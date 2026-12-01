@@ -1,61 +1,94 @@
 #!/usr/bin/env python3
 """
-从星露谷游戏的对话与信件数据中提取英中对照翻译。
+从星露谷游戏数据中提取英中对照翻译（面向《Bilingual Subtitle》Mod 的数据模板版）。
 
-前置条件：
-  需要先用解包工具（如 StardewXnbHack）把游戏的 Content 目录解包，
-  本脚本读取的是解包后的 .json 文件，不能直接读 .xnb。
+这是模板版脚本：路径为占位符，填入你自己的目录即可运行。
+逻辑与作者自用版完全一致，自用版更新时本文件会同步。
 
 原理：
-  1. 对话：Characters/Dialogue 下按语言分文件存储，如 Evelyn.json（英文）和
-     Evelyn.zh-CN.json（中文）。两个文件 key 相同，value 是带命令标记的对话文本。
-     按 #$b# / #$e# 分隔符拆分多句对话，去掉命令标记（$h $s 等），
-     生成 { "英文原文": "中文译文" } 的对照表。
-  2. 信件：Data/mail.json（英文）与 mail.zh-CN.json（中文）按 mailTitle 对齐，
-     剥掉 %item/%action/[#] 等命令与格式标记（^ 换行符保留），
-     生成 { "mailTitle": "整封中文正文" }。
+  游戏的文本数据按语言分文件存储，如 Evelyn.json（英文）和 Evelyn.zh-CN.json（中文），
+  两边 key 相同、结构对齐。本脚本逐源解析、中英配对，生成 { "英文原文": "中文译文" } 对照表。
+
+  1. Characters/Dialogue/*.json → dialogues.json      NPC 日常对话（叠加管线）
+  2. Data/mail.json             → mails.json          信件（整信替换管线，按 mailTitle 索引）
+  3. Strings/*.json             → strings.json        字符串表（对话式标记体系）
+                                   letter_strings.json 信纸文本（失落之书/地图告示/精选信纸）
+  4. Data/Events/*.json         → events.json         事件脚本文本（speak/message/头顶台词/问答）
+
+  对话文本按 #$b# / #$e# 拆分多句，去掉命令标记（$h $s 等）与 ${a^b}$ 性别块（展开为男/女两条）。
+  事件脚本按引号感知规则切命令（镜像 Event.ParseCommands / ArgUtility.SplitQuoteAware）。
+
+标记符号的完整对照（含源码出处）见 Mod 仓库的 Docs/翻译数据说明.md。
+
+前置条件：
+  需要先用 StardewXnbHack 把游戏 Content 解包成 json 格式（得到 Characters/Data/Strings 等子目录）。
 
 用法：
-  1. 修改下面配置区的 4 个路径（DIALOGUE_DIR / OUTPUT_FILE / MAIL_DIR / MAIL_OUTPUT_FILE）
+  1. 修改下方两个占位路径（标注 ← 改这里）
   2. python extract_translations_template.py
+  3. 生成的 5 份 json 复制到 Mod 的 translations/ 目录即可被 Mod 加载
 """
 
 import json
 import os
-import random
 import re
+import sys
 
-# ===== 配置（使用前必改）=====
+# ===== 配置 =====
 
-# 游戏对话数据目录（位于解包后的 Content 目录下）
-# Windows 示例：r"D:\Stardew Valley\Content (unpacked)\Characters\Dialogue"
-# macOS / Linux 示例：r"/path/to/Stardew Valley/Content (unpacked)/Characters/Dialogue"
-DIALOGUE_DIR = r"your_path"
+# 游戏解包目录：StardewXnbHack 解包产物，含 Characters / Data / Strings 等子目录
+# Windows 示例：r"D:\Games\Stardew Valley\Content (unpacked)"
+# macOS / Linux 示例：r"/path/to/Stardew Valley/Content (unpacked)"
+UNPACKED_DIR = r"your_path"                                           # ← 改这里
 
-# 对话输出文件路径，所在目录不存在会自动创建；只写文件名则输出到当前目录
-# Windows 示例：r"D:\Stardew Valley\BilingualSubtitle\translations\dialogues.json"
-# macOS / Linux 示例：r"/path/to/BilingualSubtitle/translations/dialogues.json"
-OUTPUT_FILE = r"your_path"
+# 输出目录：Mod 的 translations 文件夹（5 份 json 输出到这里），不存在会自动创建
+# Windows 示例：r"D:\Mods\BilingualSubtitle\translations"
+# macOS / Linux 示例：r"/path/to/BilingualSubtitle/translations"
+TRANSLATIONS_DIR = r"your_path"                                       # ← 改这里
 
-# 信件数据目录（位于解包后的 Content 目录下，包含 mail.json 与 mail.zh-CN.json）
-# Windows 示例：r"D:\Stardew Valley\Content (unpacked)\Data"
-# macOS / Linux 示例：r"/path/to/Stardew Valley/Content (unpacked)/Data"
-MAIL_DIR = r"your_path"
+# ---- 以下路径由上面两项自动派生，一般无需修改 ----
+DIALOGUE_DIR = os.path.join(UNPACKED_DIR, 'Characters', 'Dialogue')
+DIALOGUE_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'dialogues.json')
 
-# 信件输出文件路径，所在目录不存在会自动创建；只写文件名则输出到当前目录
-# Windows 示例：r"D:\Stardew Valley\BilingualSubtitle\translations\mails.json"
-# macOS / Linux 示例：r"/path/to/BilingualSubtitle/translations/mails.json"
-MAIL_OUTPUT_FILE = r"your_path"
+MAIL_DIR = os.path.join(UNPACKED_DIR, 'Data')
+MAIL_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'mails.json')
 
-# ===== 正则（对话）=====
+STRINGS_DIR = os.path.join(UNPACKED_DIR, 'Strings')
+STRINGS_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'strings.json')
+LETTER_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'letter_strings.json')
+
+EVENTS_DIR = os.path.join(UNPACKED_DIR, 'Data', 'Events')
+EVENTS_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'events.json')
+
+# strings 表分两种标记体系：
+# - 对话式（流经 Dialogue 显示，和 Characters/Dialogue 同一套标记体系）：StringsFromCSFiles、Characters
+# - 信纸式（流经 LetterViewerMenu 显示）：Notes（失落之书页）、StringsFromMaps（地图告示）
+STRINGS_TABLES_DIALOGUE_STYLE = ["StringsFromCSFiles", "Characters"]
+STRINGS_TABLES_LETTER_STYLE = ["Notes", "StringsFromMaps"]
+# 排除的信纸 key：{0} 语义不是玩家名（如 CranePlay 的价格），不参与 Mod 端带参模板正则匹配，
+# 避免骨架误命中后把价格替换成玩家名。它们也不在双语字幕目标内，整体不提取。
+STRINGS_LETTER_EXCLUDE_KEYS = {"MovieTheater_CranePlay"}
+
+# 精选信纸 key：单参 LetterViewerMenu(string) 构造的文本来源（爷爷备忘/大师之书/大赛告示），
+# 位于 Locations / 1_6_Strings 表（这两张表其余条目不经信纸/对话框显示，不整体并入）
+CURATED_LETTER_TABLES = {
+    "Locations": ["Farm_GrandpaNote"],
+    "1_6_Strings": ["GrandpaMasteryNote", "FishingDerbySign", "SquidFestSign"],
+}
+# 注意：带 {0}/{1} 参数的模板 key 保留原形入库（不映射成 @/%farm）——
+# 运行时靠正则骨架匹配（占位符位置匹配任意内容），玩家名/农场名由 Mod 按语义替换。
+# 保留原形的原因：玩家名=农场名=同一字符串（如都是 "1"）时，显示文本无法反推占位符语义。
+
+OUTPUT_FILE = DIALOGUE_OUTPUT_FILE  # 旧名兼容
+
+# ===== 正则 =====
 
 # 对话分隔符：#$b#（对话分隔）和 #$e#（对话结束+继续）
 # 用非捕获组 (?:b|e) 避免 re.split 把 b/e 放进结果
-# 游戏里这些会把一段对话拆成多句，每句单独显示
 SPLIT_RE = re.compile(r'#\$(?:b|e)#')
 
 # 清理标记（按顺序执行）：
-# 1. #$...# 形式：#$1 key#（引用）、#$q ...#（问题）、#$r ...#（响应）等
+# 1. #$...# 形式：#$1 key#（引用）、#$r ...#（响应）等
 HASH_CMD_RE = re.compile(r'#\$\w+(?:\s+[^\s#]+)*#')
 # 2. $xxx 形式：$h（happy）、$s（sad）、$u（unique）、$k（kill）、$9 等（含数字标记）
 DOLLAR_CMD_RE = re.compile(r'\$[a-zA-Z0-9]+')
@@ -68,27 +101,27 @@ LANG_SUFFIX_RE = re.compile(
     r'\.(zh-CN|de-DE|es-ES|fr-FR|hu-HU|it-IT|ja-JP|ko-KR|pt-BR|ru-RU|tr-TR)\.json$'
 )
 
-# ===== 正则（信件）=====
-# 信件文本（mail.json）与对话（Dialogue）标记体系不同：
-#   - ^ 在信件里是换行符（Dialogue 里是性别切换），必须保留
-#   - @ 是玩家名占位符，保留（运行时由 Mod 替换为 Game1.player.Name）
-#   - %item ... %% / %action ... %% 成对命令，整段剥掉（游戏构造信件时已消费）
-#   - [#] 后是信件标题，取 [0] 即正文
-#   - [letterbg n] / [textcolor x] 等方括号格式标签，剥掉
-#   - 独立 %xxx 命令（%noturn 等）剥掉，但保留占位符白名单
+# 性别 token 块：${Mr.^Ms.}$（Dialogue.applyGenderSwitchBlocks，Dialogue.cs:1094）
+# 运行时按玩家性别解析成对应称呼；提取时展开为男/女两条候选文本都入库。
+# 块内允许 {0} 这类 LoadString 模板占位符（如 ItemDeliveryQuest 的送货文本）。
+# 注意裸 ^ 的性别切换（前半男版后半女版）由 _extract_single 的 ^ 拆分处理，两者是不同语法。
+GENDER_TOKEN_RE = re.compile(r'\$\{((?:[^{}]|\{\d+\})*)\}\$')
 
-# %item ... %% 成对（非贪婪，跨行 [\s\S]）
-MAIL_ITEM_RE = re.compile(r'%item[\s\S]*?%%')
-# %action ... %% 成对
-MAIL_ACTION_RE = re.compile(r'%action[\s\S]*?%%')
-# 方括号格式标签：[letterbg 2] / [textcolor red] 等
-MAIL_TAG_RE = re.compile(r'\[[a-zA-Z]+[^\]]*\]')
-# 独立 % 命令，保留占位符白名单（信件里可能出现 %farm %spouse %kid1 %kid2 %time %secretsanta 等）
-MAIL_PERCENT_CMD_RE = re.compile(
-    r'%(?!spouse|farm|time|kid1|kid2|firstnameletter|favorite|secretsanta|season|year)[a-zA-Z0-9]+'
-)
-# 残余的 %% （理论上已被成对正则带走，兜底）
-MAIL_DOUBLE_PERCENT_RE = re.compile(r'%%')
+
+def _gender_variant(token_content, male):
+    """token 块内容取男版或女版段（游戏按 '¦' 或 '^' 分割，取首/尾段）。"""
+    parts = token_content.split('¦') if '¦' in token_content else token_content.split('^')
+    return parts[0] if male else parts[-1]
+
+
+def expand_gender_tokens(text):
+    """含 ${a^b}$ 块的文本展开为 [男版, 女版]；无块返回 [原文本]。"""
+    if '${' not in text:
+        return [text]
+    return [
+        GENDER_TOKEN_RE.sub(lambda m: _gender_variant(m.group(1), True), text),
+        GENDER_TOKEN_RE.sub(lambda m: _gender_variant(m.group(1), False), text),
+    ]
 
 
 def clean_text(text):
@@ -97,6 +130,27 @@ def clean_text(text):
     text = DOLLAR_CMD_RE.sub('', text)
     text = PERCENT_CMD_RE.sub('', text)
     return text.strip()
+
+
+# ===== 信件清理 =====
+# 信件文本（mail.json）与对话（Dialogue）标记体系不同：
+#   - ^ 在信件里是换行符（Dialogue 里是性别切换），必须保留
+#   - @ 是玩家名占位符，保留（运行时由 Mod 替换为 Game1.player.Name）
+#   - %item ... %% / %action ... %% 成对命令，整段剥掉（游戏构造信件时已消费）
+#   - [#] 后是信件标题，取 [0] 即正文
+#   - [letterbg n] / [textcolor x] 等方括号格式标签，剥掉
+#   - 独立 %xxx 命令（%noturn 等）剥掉，但保留占位符白名单
+
+MAIL_ITEM_RE = re.compile(r'%item[\s\S]*?%%')
+MAIL_ACTION_RE = re.compile(r'%action[\s\S]*?%%')
+MAIL_TAG_RE = re.compile(r'\[[a-zA-Z]+[^\]]*\]')
+# 信纸式文本里游戏真正消费的标签只有 letterbg / textcolor 两种
+# （LetterViewerMenu.ApplyCustomFormatting 只识别这两个，其余 [..] 是正文，不能剥）
+LETTER_TAG_RE = re.compile(r'\[(?:letterbg|textcolor)[^\]]*\]')
+MAIL_PERCENT_CMD_RE = re.compile(
+    r'%(?!spouse|farm|time|kid1|kid2|firstnameletter|favorite|secretsanta|season|year)[a-zA-Z0-9]+'
+)
+MAIL_DOUBLE_PERCENT_RE = re.compile(r'%%')
 
 
 def clean_mail_text(text):
@@ -112,7 +166,6 @@ def clean_mail_text(text):
 
 def extract_pairs(en_value, zh_value):
     """从一对英文/中文对话 value 提取英中对照。按分隔符拆分多句。"""
-    # 先按 || 拆分多对话（multipleDialogueDelineator，游戏随机或按条件选一个）
     en_multi = en_value.split('||')
     zh_multi = zh_value.split('||')
 
@@ -121,18 +174,42 @@ def extract_pairs(en_value, zh_value):
         for en_m, zh_m in zip(en_multi, zh_multi):
             pairs.extend(_extract_single(en_m, zh_m))
     else:
-        # || 数不匹配，整体处理
         pairs.extend(_extract_single(en_value, zh_value))
     return pairs
 
 
 def _extract_single(en_value, zh_value):
-    """单个对话（已按 || 拆分后）的提取。"""
-    # 游戏在 Dialogue.cs 703 行把 * 替换成 #$b#（分隔符），这里同步处理
-    en_value = en_value.replace('*', '#$b#')
-    zh_value = zh_value.replace('*', '#$b#')
+    """单个对话（已按 || 拆分后）的提取。先展开 ${a^b}$ 性别 token 块，再做后续拆分清理。
+    常见情形：英文侧有性别块（Mr./Ms.），中文侧不区分性别——此时英文男/女两条
+    各与同一条中文配对。"""
+    en_variants = expand_gender_tokens(en_value)
+    zh_variants = expand_gender_tokens(zh_value)
+    if len(en_variants) == len(zh_variants):
+        pairs = list(zip(en_variants, zh_variants))
+    elif len(en_variants) > 1 and len(zh_variants) == 1:
+        pairs = [(en_v, zh_variants[0]) for en_v in en_variants]
+    elif len(en_variants) == 1 and len(zh_variants) > 1:
+        pairs = [(en_variants[0], zh_v) for zh_v in zh_variants]
+    else:
+        # 两侧块数都 >1 且不相等（异常数据），保底按原文本处理
+        pairs = [(en_value, zh_value)]
 
-    # 按 ^ 拆分性别版本（^ 前是男版，后是女版）
+    out = []
+    for en_v, zh_v in pairs:
+        out.extend(_extract_single_without_tokens(en_v, zh_v))
+    return out
+
+
+def _extract_single_without_tokens(en_value, zh_value):
+    """性别块展开后的单个文本提取。"""
+    # $q/$r 内嵌问答优先解析（结构化切段，产出问题/选项 pair）
+    qr_pairs = try_parse_qr(en_value, zh_value)
+    if qr_pairs is not None:
+        return qr_pairs
+
+    # 按 ^ 拆分性别版本（^ 前是男版，后是女版）。
+    # 注意：普通对话文本里的 * 运行时原样显示（Dialogue.cs:703 的 *→#$b# 替换仅限
+    # $p 问答选项内部），提取侧不做 * 处理，与运行时保持一致。
     en_genders = en_value.split('^')
     zh_genders = zh_value.split('^')
 
@@ -142,6 +219,51 @@ def _extract_single(en_value, zh_value):
             pairs.extend(_split_sentences(en_g, zh_g))
     else:
         pairs.extend(_split_sentences(en_value, zh_value))
+    return pairs
+
+
+def try_parse_qr(en_value, zh_value):
+    """解析 $q/$r 内嵌问答（Dialogue 的对话内选项）。
+
+    结构（按 # 切段后命令段与文本段交替）：
+      [$]q <参数>#<问题>#$r <参数>#<选项1>#[$]r <参数>#<选项2>#...#<后续命令>#<后续文本>...
+    运行时 getCurrentString() 返回问题文本，选项渲染成按钮（NPCDialogueResponse）。
+
+    产出：问题 pair + 每个选项 pair + 问答区之后剩余文本的 pairs。
+    中英段数不一致、问答位置错位等结构异常时返回 None（保底走原逻辑）。"""
+    en_segs = en_value.split('#')
+    zh_segs = zh_value.split('#')
+    if len(en_segs) != len(zh_segs):
+        return None
+
+    qi = next((i for i, s in enumerate(en_segs) if s.strip().startswith('$q')), None)
+    if qi is None:
+        return None
+    if not zh_segs[qi].strip().startswith('$q'):
+        return None  # 中英问答位置不一致
+    n = len(en_segs)
+    if qi + 1 >= n:
+        return None
+
+    pairs = []
+    # 问题段
+    pairs.extend(_extract_single_without_tokens(en_segs[qi + 1], zh_segs[qi + 1]))
+
+    # 选项段：$r 命令段与选项文本段交替，直到遇到非 $r 命令段
+    i = qi + 2
+    while i < n and en_segs[i].strip().startswith('$r'):
+        if not zh_segs[i].strip().startswith('$r'):
+            return None  # 选项数量/位置中英错位
+        if i + 1 >= n:
+            return None  # $r 后缺选项文本，结构不完整
+        pairs.extend(_extract_single_without_tokens(en_segs[i + 1], zh_segs[i + 1]))
+        i += 2
+
+    # 剩余段（$q 前置内容 + 问答区之后的内容）拼接后走原逻辑
+    rest_en = '#'.join(en_segs[:qi] + en_segs[i:])
+    rest_zh = '#'.join(zh_segs[:qi] + zh_segs[i:])
+    if rest_en.strip() and rest_zh.strip():
+        pairs.extend(_extract_single_without_tokens(rest_en, rest_zh))
     return pairs
 
 
@@ -167,8 +289,7 @@ def _split_sentences(en_value, zh_value):
 
 def extract_mails():
     """提取信件中文译文：按 mailTitle 对齐 mail.json(英) 与 mail.zh-CN.json(中)，
-    只保留中文译文（清理命令标记后），输出 { mailTitle: 整封中文正文 }。
-    英文原文不存（运行时游戏 mailMessage 即英文，Mod 只替换成中文）。"""
+    只保留中文译文（清理命令标记后），输出 { mailTitle: 整封中文正文 }。"""
     en_path = os.path.join(MAIL_DIR, 'mail.json')
     zh_path = os.path.join(MAIL_DIR, 'mail.zh-CN.json')
     if not os.path.exists(en_path) or not os.path.exists(zh_path):
@@ -194,42 +315,279 @@ def extract_mails():
         if zh_clean:
             output[k] = zh_clean
 
-    # 写输出（MAIL_OUTPUT_FILE 不含目录部分时 dirname 为空，跳过创建）
-    mail_out_dir = os.path.dirname(MAIL_OUTPUT_FILE)
-    if mail_out_dir:
-        os.makedirs(mail_out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(MAIL_OUTPUT_FILE), exist_ok=True)
     with open(MAIL_OUTPUT_FILE, 'w', encoding='utf-8') as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
 
     print(f'\n[mail] 提取完成：{len(output)} 封信件中文译文（跳过 {skipped}）')
     print(f'  输出：{MAIL_OUTPUT_FILE}')
-    # 随机抽样，方便人工抽查提取结果
     if output:
-        sample_n = min(2, len(output))
-        for k, v in random.sample(list(output.items()), sample_n):
-            print(f'  样本 [{k}]:')
-            print(f'    {v[:120]}')
+        sample_k = next(iter(output))
+        print(f'  样本 [{sample_k}]:')
+        print(f'    {output[sample_k][:120]}...')
+
+
+# ===== 引号感知切分（模拟游戏 ArgUtility.SplitQuoteAware） =====
+# 事件脚本的命令按 '/' 分隔，文本参数用双引号包裹：speak Abigail "文本"
+# 游戏解析时分两级：先按 '/' 切命令（保留引号，文本里的 '/' 不切分），
+# 再按空格切参数（剥引号，\" 还原成 "）。提取必须镜像同样的行为。
+
+def split_quote_aware(text, delimiter, keep_quotes=False, trim=False, remove_empty=True):
+    """引号感知切分。keep_quotes=True 保留引号字符（命令级），False 剥引号并把 \\" 还原为 "（参数级）。"""
+    parts = []
+    cur = []
+    in_quote = False
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '\\' and i + 1 < n and text[i + 1] == '"':
+            cur.append('\\"' if keep_quotes else '"')
+            i += 2
+            continue
+        if c == '"':
+            in_quote = not in_quote
+            if keep_quotes:
+                cur.append(c)
+            i += 1
+            continue
+        if c == delimiter and not in_quote:
+            parts.append(''.join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    parts.append(''.join(cur))
+    if trim:
+        parts = [p.strip() for p in parts]
+    if remove_empty:
+        parts = [p for p in parts if p]
+    return parts
+
+
+# ===== 事件脚本解析 =====
+# 事件数据 value 是命令串（前置条件在 key 里）：nightTime/..../speak Abigail "文本"/pause 500/...
+# 四类文本命令（Event.cs 静态命令方法，参数下标按 ArgUtility 约定）：
+#   speak <NPC> <文本>            → Dialogue → DialogueBox 角色路径
+#   message <文本>                → DialogueBox 文本路径（Game1.drawDialogueNoTyping）
+#   textAboveHead <NPC> <文本>    → 头顶气泡（不走 DialogueBox）
+#   quickQuestion <问题>#<选项>#...(break)<反应命令组按答案分组，组内命令按 \ 分隔>
+#       反应组里可能嵌套 speak/message，递归解析（Event.cs:15954 Split("\\")）
+EVENT_TEXT_CMD_ARG_INDEX = {'speak': 2, 'message': 1, 'textAboveHead': 2}
+
+
+def parse_event_texts(script):
+    """解析事件脚本，按出现顺序返回 [(命令类型, 文本)]。"""
+    texts = []
+    for cmd in split_quote_aware(script, '/', keep_quotes=True, trim=True):
+        texts.extend(_parse_event_command(cmd, 0))
+    return texts
+
+
+def _parse_event_command(cmd, depth):
+    if not cmd:
+        return []
+    name = cmd.split(' ', 1)[0].strip()
+    if name in EVENT_TEXT_CMD_ARG_INDEX:
+        args = split_quote_aware(cmd, ' ', keep_quotes=False)
+        idx = EVENT_TEXT_CMD_ARG_INDEX[name]
+        if len(args) > idx and args[idx].strip():
+            return [(name, args[idx])]
+        return []
+    if name == 'quickQuestion' and depth < 3:
+        body = cmd.split(' ', 1)[1] if ' ' in cmd else ''
+        parts = body.split('(break)')
+        out = []
+        qa = [t.strip() for t in parts[0].split('#')]
+        if qa and qa[0]:
+            out.append(('qq_question', qa[0]))
+        for ans in qa[1:]:
+            if ans:
+                out.append(('qq_answer', ans))
+        for group in parts[1:]:
+            for sub in group.split('\\'):
+                sub = sub.strip()
+                if sub:
+                    out.extend(_parse_event_command(sub, depth + 1))
+        return out
+    return []
+
+
+def extract_events():
+    """提取事件文本：按地点文件对齐 EN/ZH，事件内按命令顺序配对。
+    中英文本列表长度或命令类型不一致的事件跳过并记录（结构不对齐，无法安全配对）。"""
+    output = {}
+    stats = {'files': 0, 'events': 0, 'pairs': 0,
+             'skipped_no_zh': 0, 'events_misaligned': 0}
+    misaligned = []
+
+    for filename in sorted(os.listdir(EVENTS_DIR)):
+        if not filename.endswith('.json') or LANG_SUFFIX_RE.search(filename):
+            continue
+        zh_path = os.path.join(EVENTS_DIR, filename[:-5] + '.zh-CN.json')
+        if not os.path.exists(zh_path):
+            stats['skipped_no_zh'] += 1
+            continue
+
+        with open(os.path.join(EVENTS_DIR, filename), 'r', encoding='utf-8') as f:
+            en_data = json.load(f)
+        with open(zh_path, 'r', encoding='utf-8') as f:
+            zh_data = json.load(f)
+        stats['files'] += 1
+
+        for event_id, en_script in en_data.items():
+            zh_script = zh_data.get(event_id)
+            if not isinstance(en_script, str) or not isinstance(zh_script, str):
+                continue
+            stats['events'] += 1
+            en_texts = parse_event_texts(en_script)
+            zh_texts = parse_event_texts(zh_script)
+            if len(en_texts) != len(zh_texts) or any(
+                    a[0] != b[0] for a, b in zip(en_texts, zh_texts)):
+                stats['events_misaligned'] += 1
+                misaligned.append(f'{filename[:-5]}#{event_id}')
+                continue
+            for (_, en_t), (_, zh_t) in zip(en_texts, zh_texts):
+                for en_clean, zh_clean in extract_pairs(en_t, zh_t):
+                    if en_clean and zh_clean and en_clean not in output:
+                        output[en_clean] = zh_clean
+                        stats['pairs'] += 1
+
+    os.makedirs(os.path.dirname(EVENTS_OUTPUT_FILE), exist_ok=True)
+    with open(EVENTS_OUTPUT_FILE, 'w', encoding='utf-8') as f:
+        json.dump(output, f, ensure_ascii=False, indent=2)
+
+    print(f'\n[events] 提取完成：{stats["pairs"]} 条（事件 {stats["events"]} 个，'
+          f'结构不对齐跳过 {stats["events_misaligned"]} 个，无中文文件 {stats["skipped_no_zh"]} 个）')
+    if misaligned:
+        print(f'  不对齐事件（最多列 10 个）: {misaligned[:10]}')
+    print(f'  输出：{EVENTS_OUTPUT_FILE}')
+    return output
+
+
+# ===== 信纸式文本（Notes / StringsFromMaps / 精选 key） =====
+# 与对话式（extract_pairs）的差异：
+#   - ^ 是换行不是性别切换：整句保留不拆分（与 mails 一致）
+#   - 运行时 \n 先被替换成 ^（Farm.cs:1126 对 Farm_GrandpaNote 的处理）
+#   - [letterbg]/[textcolor] 标签被 ApplyCustomFormatting 消费后移除，提取时同步剥掉
+#   - {0}/{1} 模板占位符保留原形（Mod 端正则匹配 + 语义替换）
+#   - %% 保留（信纸语境里是 %revealtaste 命令的分隔符，运行侧不删，两侧对称）
+
+def clean_letter_string(text):
+    """信纸式文本清理（与 Mod 端 CtorText 查询侧的清理必须严格镜像）。"""
+    text = text.replace('\r\n', '\n').replace('\n', '^')
+    text = LETTER_TAG_RE.sub('', text)
+    return text.strip()
+
+
+def extract_letter_pair(en_text, zh_text):
+    en_clean = clean_letter_string(en_text)
+    zh_clean = clean_letter_string(zh_text)
+    if en_clean and zh_clean:
+        return en_clean, zh_clean
+    return None
+
+
+def extract_strings_tables():
+    """提取 strings 表翻译。对话式表复用 extract_pairs（同 Dialogue 标记体系）输出 strings.json；
+    信纸式表用 clean_letter_string（^ 换行 / 标签剥离 / {0}/{1} 模板保留）输出 letter_strings.json。"""
+    dialogue_output = {}
+    letter_output = {}
+    stats = {'dialogue_pairs': 0, 'letter_pairs': 0, 'skipped': 0}
+
+    def load_table(table):
+        with open(os.path.join(STRINGS_DIR, table + '.json'), 'r', encoding='utf-8') as f:
+            en = json.load(f)
+        zh_path = os.path.join(STRINGS_DIR, table + '.zh-CN.json')
+        with open(zh_path, 'r', encoding='utf-8') as f:
+            zh = json.load(f)
+        return en, zh
+
+    # 对话式：StringsFromCSFiles、Characters → strings.json
+    for table in STRINGS_TABLES_DIALOGUE_STYLE:
+        en, zh = load_table(table)
+        for key, en_v in en.items():
+            zh_v = zh.get(key)
+            if not isinstance(en_v, str) or not isinstance(zh_v, str):
+                stats['skipped'] += 1
+                continue
+            for en_clean, zh_clean in extract_pairs(en_v, zh_v):
+                if en_clean and zh_clean and en_clean not in dialogue_output:
+                    dialogue_output[en_clean] = zh_clean
+                    stats['dialogue_pairs'] += 1
+
+    # 信纸式：Notes（失落之书页）、StringsFromMaps（地图告示）→ letter_strings.json
+    for table in STRINGS_TABLES_LETTER_STYLE:
+        en, zh = load_table(table)
+        for key, en_v in en.items():
+            if key in STRINGS_LETTER_EXCLUDE_KEYS:
+                continue
+            zh_v = zh.get(key)
+            if not isinstance(en_v, str) or not isinstance(zh_v, str):
+                stats['skipped'] += 1
+                continue
+            pair = extract_letter_pair(en_v, zh_v)
+            if pair and pair[0] not in letter_output:
+                letter_output[pair[0]] = pair[1]
+                stats['letter_pairs'] += 1
+
+    # 精选信纸 key（{0}/{1} 模板保留原形）→ letter_strings.json
+    for table, keys in CURATED_LETTER_TABLES.items():
+        en, zh = load_table(table)
+        for key in keys:
+            pair = extract_letter_pair(en.get(key, ''), zh.get(key, ''))
+            if pair and pair[0] not in letter_output:
+                letter_output[pair[0]] = pair[1]
+                stats['letter_pairs'] += 1
+            elif pair is None:
+                print(f'  [strings] 警告：精选 key {table}:{key} 清理后为空')
+
+    for path, data in ((STRINGS_OUTPUT_FILE, dialogue_output),
+                       (LETTER_OUTPUT_FILE, letter_output)):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
+    print(f'\n[strings] 提取完成：对话式 {stats["dialogue_pairs"]} 条 + 信纸式 {stats["letter_pairs"]} 条'
+          f'（跳过非字符串 {stats["skipped"]}）')
+    print(f'  输出：{STRINGS_OUTPUT_FILE}')
+    print(f'  输出：{LETTER_OUTPUT_FILE}')
+    return dialogue_output, letter_output
+
+
+def report_conflicts(new_output, source_name, existing_path):
+    """报告新数据与已有翻译文件的同 key 冲突（同英文不同中文）。
+    运行时 Mod 按 dialogues → events → strings → letter_strings 顺序加载，先加载的优先。"""
+    if not os.path.exists(existing_path):
+        return
+    with open(existing_path, 'r', encoding='utf-8') as f:
+        existing = json.load(f)
+    conflicts = [(k, existing[k], new_output[k]) for k in new_output
+                 if k in existing and existing[k] != new_output[k]]
+    print(f'\n[conflict] {source_name} 与 {os.path.basename(existing_path)} '
+          f'重叠 {len([k for k in new_output if k in existing])} 条，其中冲突 {len(conflicts)} 条')
+    for k, old_zh, new_zh in conflicts[:5]:
+        print(f'  key: {k[:60]}...')
+        print(f'    已有: {old_zh[:50]}')
+        print(f'    新提: {new_zh[:50]}')
 
 
 def main():
-    # 路径预检查：给出可读的提示，而不是抛出堆栈
-    all_paths = {
-        'DIALOGUE_DIR': DIALOGUE_DIR,
-        'OUTPUT_FILE': OUTPUT_FILE,
-        'MAIL_DIR': MAIL_DIR,
-        'MAIL_OUTPUT_FILE': MAIL_OUTPUT_FILE,
-    }
-    unfilled = [name for name, value in all_paths.items() if value == 'your_path']
-    if unfilled:
-        raise SystemExit(
-            "请先修改脚本顶部配置区的路径再运行，仍为占位符的有："
-            + ", ".join(unfilled)
-        )
-    if not os.path.isdir(DIALOGUE_DIR):
-        raise SystemExit(
-            f"对话目录不存在：{DIALOGUE_DIR}\n"
-            "请确认路径填写正确，且已用解包工具把游戏 Content 目录解包为 .json 文件。"
-        )
+    # 预检查：占位路径未填或不存在时给出明确提示（替代裸堆栈）
+    missing = []
+    if UNPACKED_DIR == r"your_path" or not os.path.isdir(UNPACKED_DIR):
+        missing.append(f'UNPACKED_DIR（游戏解包目录）：{UNPACKED_DIR}')
+    if TRANSLATIONS_DIR == r"your_path":
+        missing.append(f'TRANSLATIONS_DIR（输出目录）：{TRANSLATIONS_DIR}')
+    elif not os.path.isdir(TRANSLATIONS_DIR):
+        os.makedirs(TRANSLATIONS_DIR, exist_ok=True)
+        print(f'[提示] 输出目录不存在，已自动创建：{TRANSLATIONS_DIR}')
+    if missing:
+        print('请先修改脚本顶部标注「← 改这里」的占位路径：')
+        for m in missing:
+            print(f'  - {m}')
+        print('\n解包目录获取方式：用 StardewXnbHack 解包游戏 Content（得到 Characters/Data/Strings 等子目录）。')
+        sys.exit(1)
 
     output = {}
     stats = {'files': 0, 'pairs': 0, 'skipped': 0}
@@ -268,10 +626,7 @@ def main():
                     output[en_clean] = zh_clean
                     stats['pairs'] += 1
 
-    # 写输出（OUTPUT_FILE 不含目录部分时 dirname 为空，跳过创建）
-    out_dir = os.path.dirname(OUTPUT_FILE)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
     with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
 
@@ -280,16 +635,31 @@ def main():
     print(f"  提取翻译：{stats['pairs']} 条")
     print(f"  输出：{OUTPUT_FILE}")
 
-    # 随机抽样，方便人工抽查提取结果
-    if output:
-        sample_n = min(3, len(output))
-        print(f"\n随机抽样（{sample_n} 条）：")
-        for en, zh in random.sample(list(output.items()), sample_n):
-            print(f"  {en}")
-            print(f"    -> {zh}")
-
-    # 信件翻译提取（MAIL_DIR 不存在时会在函数内友好提示并跳过，不影响对话提取）
     extract_mails()
+
+    strings_output, letter_output = extract_strings_tables()
+
+    events_output = extract_events()
+
+    # 冲突报告（运行时按 dialogues → events → strings → letter_strings 顺序加载，先加载的优先）
+    report_conflicts(events_output, 'events', DIALOGUE_OUTPUT_FILE)
+    report_conflicts(strings_output, 'strings', DIALOGUE_OUTPUT_FILE)
+    report_conflicts(strings_output, 'strings', EVENTS_OUTPUT_FILE)
+    report_conflicts(letter_output, 'letter_strings', DIALOGUE_OUTPUT_FILE)
+    report_conflicts(letter_output, 'letter_strings', EVENTS_OUTPUT_FILE)
+    report_conflicts(letter_output, 'letter_strings', STRINGS_OUTPUT_FILE)
+
+    test_keys = [
+        "Why, hello and welcome to our little community, dear!",
+        "You can call me 'Granny' if you like.",
+    ]
+    print(f"\n验证示例（和之前手写的对照）：")
+    for k in test_keys:
+        if k in output:
+            print(f"  [OK] {k}")
+            print(f"       -> {output[k]}")
+        else:
+            print(f"  [MISS] 未找到：{k}")
 
 
 if __name__ == '__main__':

@@ -141,39 +141,73 @@ internal static class LetterPatches
         }
     }
 
-    /// <summary>对中文译文做占位符正向替换（@→玩家名、%farm→农场名、%spouse→配偶名 等）。</summary>
+    /// <summary>
+    /// 单参构造 Postfix：事件弹出的信纸（爷爷备忘/大师之书/大赛告示/失落之书页等，无 mailTitle）。
+    /// 用文本查找翻译（Get 的反向占位符替换处理玩家名/农场名）。
+    /// 查询前剥掉 [letterbg]/[textcolor] 标签——镜像游戏 ApplyCustomFormatting
+    /// （它会把标签从文本移除，而 strings.json 的 key 是剥标签后的文本）。
+    /// </summary>
+    internal static void CtorText_Postfix(LetterViewerMenu __instance, string text)
+    {
+        try
+        {
+            if (__instance.isMail)
+                return; // 保险：真正的信件走 Ctor_Postfix（单参构造不会设 isMail，两者不重叠）
+
+            var st = GetOrCreateState(__instance);
+            st.EnglishPages = new List<string>(__instance.mailMessage);
+
+            // 查询前做与提取侧 clean_letter_string 镜像的清理：
+            // - 剥 [letterbg]/[textcolor] 标签（镜像游戏 ApplyCustomFormatting）
+            // - Trim（模板值的首尾空格，如告示标签后的缩进空格；两侧必须对称，否则精确匹配失败）
+            // 不做 \n→^：调用点（readNote / Farm.cs）已替换，查询串即最终显示文本。
+            string queryText = System.Text.RegularExpressions.Regex.Replace(
+                text, @"\[(?:letterbg|textcolor)[^\]]*\]", "").Trim();
+
+            // 先精确/反向替换查询；失败后走信纸查找（带参模板正则骨架匹配，解决
+            // 玩家名=农场名时显示文本无法反推占位符的歧义）
+            string? zh = _translations?.Get(queryText);
+            if (string.IsNullOrEmpty(zh))
+                zh = _translations?.GetLetterText(queryText);
+            if (string.IsNullOrEmpty(zh))
+            {
+                _monitor.Log($"[letter] 无中文翻译（查询串前 60 字符：{queryText.Substring(0, Math.Min(60, queryText.Length))}）", LogLevel.Debug);
+                return;
+            }
+
+            zh = ApplyPlaceholders(zh, __instance);
+
+            if (!FontCache.IsLoaded)
+                FontCache.Load();
+            int pageHeight = __instance.height - 128;
+            if (__instance.HasInteractable())
+                pageHeight -= 32;
+
+            var snap = FontCache.SaveAndApply();
+            try
+            {
+                st.ChinesePages = SpriteText.getStringBrokenIntoSectionsOfHeight(
+                    zh, __instance.width - 64, pageHeight);
+            }
+            finally
+            {
+                FontCache.Restore(snap);
+            }
+            _monitor.Log($"[letter] 文本信纸就绪（英 {st.EnglishPages.Count} 页 / 中 {st.ChinesePages.Count} 页）", LogLevel.Debug);
+        }
+        catch (Exception ex)
+        {
+            _monitor.Log($"LetterPatches CtorText_Postfix 失败：\n{ex}", LogLevel.Error);
+        }
+    }
+
+    /// <summary>
+    /// 对中文译文做占位符正向替换：通用部分（@ %farm %spouse 等）走 TranslationService.ApplyPlaceholders，
+    /// 这里补上信件专属的 %secretsanta（依赖 menu.isFromCollection 上下文）。
+    /// </summary>
     private static string ApplyPlaceholders(string zh, LetterViewerMenu menu)
     {
-        var player = Game1.player;
-        if (player == null)
-            return zh;
-
-        // @ → 玩家名
-        zh = zh.Replace("@", player.Name);
-
-        // 性别切换块（^ 在信件里是换行，altTokenOnly:true 只处理 ^token 形式，普通 ^ 保留为换行）
-        zh = Dialogue.applyGenderSwitch(player.Gender, zh, altTokenOnly: true);
-
-        // %farm → 农场名
-        string farm = player.farmName.Value;
-        if (!string.IsNullOrEmpty(farm))
-            zh = zh.Replace("%farm", farm);
-
-        // %spouse → 配偶名
-        string? spouse = player.spouse;
-        if (!string.IsNullOrEmpty(spouse))
-        {
-            var npc = Game1.getCharacterFromName<NPC>(spouse);
-            if (npc != null)
-                zh = zh.Replace("%spouse", npc.displayName);
-        }
-
-        // %kid1 / %kid2 → 孩子名
-        var kids = player.getChildren();
-        if (kids.Count > 0)
-            zh = zh.Replace("%kid1", kids[0].displayName);
-        if (kids.Count > 1)
-            zh = zh.Replace("%kid2", kids[1].displayName);
+        zh = _translations?.ApplyPlaceholders(zh) ?? zh;
 
         // %secretsanta（与游戏构造一致：非冬季礼物节期间显示 ???）
         bool hideSecretSanta = menu.isFromCollection

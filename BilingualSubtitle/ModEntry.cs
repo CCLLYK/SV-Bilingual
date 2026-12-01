@@ -35,6 +35,12 @@ public class ModEntry : Mod
             original: AccessTools.Constructor(typeof(LetterViewerMenu), new[] { typeof(string), typeof(string), typeof(bool) }),
             postfix: new HarmonyMethod(typeof(LetterPatches), nameof(LetterPatches.Ctor_Postfix))
         );
+        // 单参构造（string）：事件弹出的信纸（爷爷备忘/大师之书/大赛告示/失落之书页），无 mailTitle，
+        // 走文本查找翻译。注意它不链式调用 3 参构造，必须单独 patch。
+        harmony.Patch(
+            original: AccessTools.Constructor(typeof(LetterViewerMenu), new[] { typeof(string) }),
+            postfix: new HarmonyMethod(typeof(LetterPatches), nameof(LetterPatches.CtorText_Postfix))
+        );
         harmony.Patch(
             original: AccessTools.Method(typeof(LetterViewerMenu), nameof(LetterViewerMenu.draw), new[] { typeof(SpriteBatch) }),
             prefix: new HarmonyMethod(typeof(LetterPatches), nameof(LetterPatches.Draw_Prefix)),
@@ -73,6 +79,18 @@ public class ModEntry : Mod
             "mails",
             "列出全部信件 mailId，可带关键词过滤：mails [filter]",
             this.OnMailsCommand);
+        this.Helper.ConsoleCommands.Add(
+            "say",
+            "测试对话框文本路径：say <文本>（含 '#' 会按游戏规则拆分）。以 Strings\\ 开头则先按 key 解析",
+            this.OnSayCommand);
+        this.Helper.ConsoleCommands.Add(
+            "showletter",
+            "测试单参信纸路径：showletter <Strings key>（{0}→玩家名, {1}→农场名, 换行→^）",
+            this.OnShowLetterCommand);
+        this.Helper.ConsoleCommands.Add(
+            "startevent",
+            "强制开始事件（跳过前置条件和已看检查）：startevent <eventId> [地点名]。地点缺省为当前地点",
+            this.OnStartEventCommand);
 #endif
 
         this.Monitor.Log("BilingualSubtitle loaded. DialogueBox.draw + LetterViewerMenu patched.", LogLevel.Info);
@@ -164,6 +182,123 @@ public class ModEntry : Mod
         }
         this.Monitor.Log(sb.ToString(), LogLevel.Info);
     }
+
+    private void OnSayCommand(string command, string[] args)
+    {
+        if (args.Length == 0)
+        {
+            this.Monitor.Log("用法：say <文本>（多词文本直接输入；以 Strings\\ 开头则先按 key 解析）", LogLevel.Warn);
+            return;
+        }
+        string text = string.Join(" ", args);
+        _mainThreadQueue.Enqueue(() =>
+        {
+            try
+            {
+                if (Game1.gameMode != 3)
+                {
+                    this.Monitor.Log("需要先载入存档（进入游戏）后才能打开对话框。", LogLevel.Warn);
+                    return;
+                }
+                if (text.StartsWith("Strings\\", StringComparison.OrdinalIgnoreCase))
+                    text = Game1.content.LoadString(text);
+                Game1.drawDialogueNoTyping(text);
+                this.Monitor.Log("已打开文本路径对话框（characterDialogue == null, dialogues[0] 渲染）", LogLevel.Info);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"打开文本对话框失败：{ex.Message}", LogLevel.Error);
+            }
+        });
+    }
+
+    private void OnShowLetterCommand(string command, string[] args)
+    {
+        if (args.Length == 0)
+        {
+            this.Monitor.Log("用法：showletter <Strings key>。例如：showletter Strings\\Locations:Farm_GrandpaNote", LogLevel.Warn);
+            return;
+        }
+        string key = args[0];
+        _mainThreadQueue.Enqueue(() =>
+        {
+            try
+            {
+                if (Game1.gameMode != 3)
+                {
+                    this.Monitor.Log("需要先载入存档（进入游戏）后才能打开信纸。", LogLevel.Warn);
+                    return;
+                }
+                // 模拟真实调用点的参数注入：Farm.cs:1126（{0}=玩家名）、GameLocation.cs:10466（{0}名 {1}农场名）
+                string text = Game1.content.LoadString(key)
+                    .Replace("{0}", Game1.player.Name)
+                    .Replace("{1}", Game1.player.farmName.Value)
+                    .Replace('\n', '^');
+                Game1.drawLetterMessage(text);
+                this.Monitor.Log($"已打开信纸 '{key}'（单参构造文本路径，可测 CN/EN 切换）", LogLevel.Info);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"打开信纸失败：{ex.Message}（检查 key 是否有效）", LogLevel.Error);
+            }
+        });
+    }
+
+    private void OnStartEventCommand(string command, string[] args)
+    {
+        if (args.Length == 0)
+        {
+            this.Monitor.Log("用法：startevent <eventId> [地点名]。例：startevent 4 Town（阿比盖尔墓地事件）。" +
+                "地点缺省为当前地点。注意：事件可能带存档副作用（旗标/物品/评分），请自行把握", LogLevel.Warn);
+            return;
+        }
+        string eventId = args[0];
+        string? locationName = args.Length > 1 ? args[1] : null;
+        _mainThreadQueue.Enqueue(() =>
+        {
+            try
+            {
+                if (Game1.gameMode != 3)
+                {
+                    this.Monitor.Log("需要先载入存档（进入游戏）后才能开始事件。", LogLevel.Warn);
+                    return;
+                }
+                if (Game1.eventUp || Game1.activeClickableMenu != null)
+                {
+                    this.Monitor.Log("当前有事件或菜单正在进行，请先退出。", LogLevel.Warn);
+                    return;
+                }
+
+                // 统一走官方 PlayEvent：同地点（淡出+startEvent）与跨地点（warp+OnLoad）
+                // 两条分支都由它处理。手工拼 warp 流程会漏掉同地点分支。
+                bool ok;
+                if (locationName == null)
+                {
+                    ok = Game1.PlayEvent(eventId, checkPreconditions: false, checkSeen: false);
+                }
+                else
+                {
+                    GameLocation? location = Utility.fuzzyLocationSearch(locationName);
+                    if (location == null)
+                    {
+                        this.Monitor.Log($"找不到地点 '{locationName}'。", LogLevel.Error);
+                        return;
+                    }
+                    ok = Game1.PlayEvent(eventId, location, out _, checkPreconditions: false, checkSeen: false);
+                }
+
+                if (ok)
+                    this.Monitor.Log($"已开始事件 '{eventId}'（跳过前置条件与已看检查）。", LogLevel.Info);
+                else
+                    this.Monitor.Log($"事件 '{eventId}' 未开始：当前/指定地点没有此事件 id。" +
+                        $"可先走到对应地点再执行 startevent {eventId}（不带地点名走当前地点分支）。", LogLevel.Warn);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"开始事件 '{eventId}' 失败：{ex.Message}", LogLevel.Error);
+            }
+        });
+    }
 #endif
 }
 
@@ -194,20 +329,27 @@ internal static class DialogueBoxPatches
             if (__instance.transitioning)
                 return;
 
+            // getCurrentString() 统一覆盖两条路径：
+            //   characterDialogue != null → NPC 对话（日常对话 / 事件 speak）
+            //   characterDialogue == null 且 dialogues 非空 → 文本路径
+            //     （事件 message 旁白 / drawObjectDialogue / quickQuestion 问题文本）
             var dialogue = __instance.characterDialogue;
-            if (dialogue == null)
-                return;
-
             string current = __instance.getCurrentString() ?? "";
             if (string.IsNullOrEmpty(current))
                 return;
 
-            // 对话内容变化时：查翻译 + log（每句话只做一次）
+            // 对话内容变化时：查翻译 + 占位符正向替换 + log（每句话只做一次，非每帧）
             if (current != _lastDialogue)
             {
                 _lastDialogue = current;
                 _currentTranslation = _translations?.Get(current);
-                string speaker = dialogue.speaker?.displayName ?? "?";
+                if (_currentTranslation != null)
+                {
+                    // 中文数据保留 @ %farm 等占位符（与游戏构造英文文本一致），显示前替换。
+                    // 不替换的话 SpriteText 会画出 @ 的字形（一个特殊图标）而非玩家名。
+                    _currentTranslation = _translations.ApplyPlaceholders(_currentTranslation);
+                }
+                string speaker = dialogue?.speaker?.displayName ?? "(旁白)";
                 string tag = _currentTranslation != null ? $" → {_currentTranslation}" : " (无翻译)";
                 _monitor.Log($"[hook] {speaker}: {current}{tag}", LogLevel.Debug);
             }
@@ -220,6 +362,8 @@ internal static class DialogueBoxPatches
                 FontCache.Load();
 
             // 在对话框下方画中文，留出边框/阴影距离
+            // 问答框（quickQuestion）：选项画在框内（heightForQuestions 向上扩展），
+            // 中文叠加在框底之下，不会与选项按钮重叠。
             int chineseX = __instance.x + 8;
             int chineseY = __instance.y + __instance.height + 12;
             int chineseWidth = __instance.width - 16;
