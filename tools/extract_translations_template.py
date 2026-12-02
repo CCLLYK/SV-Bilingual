@@ -97,6 +97,16 @@ EVENT_ALIGNMENT_OVERRIDES = {
     ],
 }
 
+# 自创翻译值覆盖：对已提取条目强制替换中文值（用于官方中文「照抄英文/漏翻」的条目）。
+# key = 英文原文（提取产物中的 key）；value = 自创中文。只覆盖已存在的 key，不新增。
+# 与 EVENT_ALIGNMENT_OVERRIDES 的区别：那是对齐「结构不一致」的事件；本表替换「结构一致但官方未翻」的值。
+# 注意：覆盖发生在清理管线之后（直接替换最终值），游戏更新后需人工复核。
+TRANSLATION_VALUE_OVERRIDES = {
+    # 【自创】祝尼魔 bundle 祝贺语（官方中文照抄英文，2026-12-02 用户批准补译）
+    "We    the  Junimo are    happy to    aid  you.  In     return we     ask for gifts   of      the valley.    If you   are one     with    forest   magic    then you    will   see    the true    nature   of  this scroll.":
+        "我们祝尼魔很乐意帮助你。作为回报，我们请求山谷的馈赠。若你与森林魔法心意相通，便能看见这卷轴真正的模样。",
+}
+
 # 秘密笔记/日记残页：Data/SecretNotes.json(英) 与 .zh-CN.json(中)，按编号 key 对齐
 # key 为笔记编号："1"-"27" 秘密笔记（O79）、"1001"-"1011" 海岛日记残页（O842，>= JOURNAL_INDEX 1000）
 SECRET_NOTES_DIR = os.path.join(UNPACKED_DIR, 'Data')
@@ -377,6 +387,7 @@ def extract_mails():
         if zh_clean:
             output[k] = zh_clean
 
+    apply_value_overrides(output, '信件')
     os.makedirs(os.path.dirname(MAIL_OUTPUT_FILE), exist_ok=True)
     with open(MAIL_OUTPUT_FILE, 'w', encoding='utf-8') as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
@@ -421,6 +432,7 @@ def extract_secret_notes():
         if zh_clean:
             output[k] = zh_clean
 
+    apply_value_overrides(output, '秘密笔记')
     os.makedirs(os.path.dirname(SECRET_NOTES_OUTPUT_FILE), exist_ok=True)
     with open(SECRET_NOTES_OUTPUT_FILE, 'w', encoding='utf-8') as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
@@ -575,6 +587,7 @@ def extract_events():
                         output[en_clean] = zh_clean
                         stats['pairs'] += 1
 
+    apply_value_overrides(output, '事件')
     os.makedirs(os.path.dirname(EVENTS_OUTPUT_FILE), exist_ok=True)
     with open(EVENTS_OUTPUT_FILE, 'w', encoding='utf-8') as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
@@ -665,6 +678,8 @@ def extract_strings_tables():
             elif pair is None:
                 print(f'  [strings] 警告：精选 key {table}:{key} 清理后为空')
 
+    apply_value_overrides(dialogue_output, 'strings对话式')
+    apply_value_overrides(letter_output, 'strings信纸式')
     for path, data in ((STRINGS_OUTPUT_FILE, dialogue_output),
                        (LETTER_OUTPUT_FILE, letter_output)):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -693,6 +708,21 @@ def report_conflicts(new_output, source_name, existing_path):
         print(f'  key: {k[:60]}...')
         print(f'    已有: {old_zh[:50]}')
         print(f'    新提: {new_zh[:50]}')
+
+
+# ===== 自创翻译值覆盖应用 =====
+
+def apply_value_overrides(output, label):
+    """对提取产物应用 TRANSLATION_VALUE_OVERRIDES（自创翻译）。
+    只覆盖已存在的 key；返回应用条数（供各域打印）。"""
+    applied = 0
+    for k, v in TRANSLATION_VALUE_OVERRIDES.items():
+        if k in output and output[k] != v:
+            output[k] = v
+            applied += 1
+    if applied:
+        print(f'  [override] {label}: 应用自创翻译 {applied} 条')
+    return applied
 
 
 # ===== 官方中文缺失对照审计（--audit，只读不写） =====
@@ -809,6 +839,7 @@ def main():
                     output[en_clean] = zh_clean
                     stats['pairs'] += 1
 
+    apply_value_overrides(output, '对话')
     os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
     with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
