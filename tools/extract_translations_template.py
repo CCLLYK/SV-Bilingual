@@ -61,6 +61,42 @@ LETTER_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'letter_strings.json')
 EVENTS_DIR = os.path.join(UNPACKED_DIR, 'Data', 'Events')
 EVENTS_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'events.json')
 
+# 手工对齐补丁：官方中英本地化结构不一致的事件（提取器安全策略会整事件跳过）。
+# key = "地点文件名#事件key前缀"；value = [(英文原文, 中文译文), ...]
+# ——人工核对过的语义位置对齐文本对，走 extract_pairs 正常清理管线入库。
+# 已知案例：Backwoods#6963327（阿比盖尔杀怪，14 心事件）官方中文删了第 4 个选项及对应反应分支
+# （11 种语言中 10 种都有 4 选项，唯简中删——2026-12-02 实证）。
+# 注意：游戏更新后这些条目需人工复核。
+# 自创翻译声明：下方标记【自创】的两条无官方译文可用（官方中文删除的内容），
+# 为 2026-12-02 经用户批准的人工补译（参考日/德/韩版本语气），与官方提取数据区分。
+EVENT_ALIGNMENT_OVERRIDES = {
+    "Backwoods#6963327": [
+        ("*gasp*...!$7", "嘶呼……！$7"),
+        ("@...?$6", "@……？$6"),
+        ("@... are you okay?$6", "@……你没事吧？$6"),
+        ("It looks like you're just scraped up a little... you had me worried!",
+         "看起来只是有一些擦伤……你可让我担心坏了！"),
+        ("I... I've never taken a life before...$s", "我……我之前从来没有杀过活物……$s"),
+        ("It's sad, but there was no other option.", "这令人难过，但我们没有其他选择。"),
+        ("Monsters don't deserve our sympathy!", "怪物不值得我们同情！"),
+        ("It's a harsh world, kid.", "孩子，这个世界很残酷。"),
+        ("Yeah... I did what I had to do.$s#$b#I guess the world's a pretty tough place. It was either you or him, right?$6",
+         "是啊……我做了该做的事。$s#$b#我想世界是非常残酷的。不论是对你来说，还是对他来说……$6"),
+        ("...Aren't they just trying to survive, like us?$s#$b#They may be our enemies, but I still think they deserve sympathy.$6#$b#Still... I did what had to be done.$6",
+         "……他们难道不是跟我们一样，只是想生存下去吗？$s#$b#他们可能是我们的敌人，但我仍然认为他们值得同情。$6#$b#不过……我还是做了该做的事。$6"),
+        ("Huh? That's pretty funny coming from someone who just got rescued...$h#$b#But... yeah... Sometimes reality forces us to do things we'd rather not... Guess I'm learning that the hard way.$6",
+         "是啊……我开始明白了……$h#$b#有时候现实迫使我们做一些我们不愿做的事情……这还挺难接受的。$6"),
+        ("Look... You've gotta be more careful from now on. I don't want to lose you.",
+         "从现在起，你必须更加小心。我不想失去你。"),
+        ("Let's put him to rest nearby... okay?$6", "我们找个安静的地方把它埋掉吧……$6"),
+        # 【自创】官方中文删除的第 4 选项（参考日「殺す必要があったの？」德「Musstest du ihn töten?」语气）
+        ("Did you have to kill him?", "你非得杀了它不可吗？"),
+        # 【自创】官方中文删除的第 4 反应分支（"guilt trip" 内疚绑架，取直白译法）
+        ("Hey! I saved your life, didn't I? Maybe you should think about that instead of putting me on a guilt trip.$a",
+         "嘿！是我救了你一命，没错吧？你该好好想想这一点，而不是让我内疚。$a"),
+    ],
+}
+
 # 秘密笔记/日记残页：Data/SecretNotes.json(英) 与 .zh-CN.json(中)，按编号 key 对齐
 # key 为笔记编号："1"-"27" 秘密笔记（O79）、"1001"-"1011" 海岛日记残页（O842，>= JOURNAL_INDEX 1000）
 SECRET_NOTES_DIR = os.path.join(UNPACKED_DIR, 'Data')
@@ -489,7 +525,7 @@ def extract_events():
     中英文本列表长度或命令类型不一致的事件跳过并记录（结构不对齐，无法安全配对）。"""
     output = {}
     stats = {'files': 0, 'events': 0, 'pairs': 0,
-             'skipped_no_zh': 0, 'events_misaligned': 0}
+             'skipped_no_zh': 0, 'events_misaligned': 0, 'events_overridden': 0}
     misaligned = []
 
     for filename in sorted(os.listdir(EVENTS_DIR)):
@@ -515,6 +551,21 @@ def extract_events():
             zh_texts = parse_event_texts(zh_script)
             if len(en_texts) != len(zh_texts) or any(
                     a[0] != b[0] for a, b in zip(en_texts, zh_texts)):
+                # 结构不对齐：先查手工对齐补丁（官方本地化增删内容的事件，人工核对文本对）
+                pairs = None
+                for okey, opairs in EVENT_ALIGNMENT_OVERRIDES.items():
+                    oloc, oeid = okey.split('#', 1)
+                    if filename[:-5] == oloc and event_id.startswith(oeid):
+                        pairs = opairs
+                        break
+                if pairs:
+                    stats['events_overridden'] += 1
+                    for en_raw, zh_raw in pairs:
+                        for en_clean, zh_clean in extract_pairs(en_raw, zh_raw):
+                            if en_clean and zh_clean and en_clean not in output:
+                                output[en_clean] = zh_clean
+                                stats['pairs'] += 1
+                    continue
                 stats['events_misaligned'] += 1
                 misaligned.append(f'{filename[:-5]}#{event_id}')
                 continue
@@ -529,7 +580,8 @@ def extract_events():
         json.dump(output, f, ensure_ascii=False, indent=2)
 
     print(f'\n[events] 提取完成：{stats["pairs"]} 条（事件 {stats["events"]} 个，'
-          f'结构不对齐跳过 {stats["events_misaligned"]} 个，无中文文件 {stats["skipped_no_zh"]} 个）')
+          f'结构不对齐跳过 {stats["events_misaligned"]} 个，手工补丁 {stats["events_overridden"]} 个，'
+          f'无中文文件 {stats["skipped_no_zh"]} 个）')
     if misaligned:
         print(f'  不对齐事件（最多列 10 个）: {misaligned[:10]}')
     print(f'  输出：{EVENTS_OUTPUT_FILE}')
@@ -643,6 +695,66 @@ def report_conflicts(new_output, source_name, existing_path):
         print(f'    新提: {new_zh[:50]}')
 
 
+# ===== 官方中文缺失对照审计（--audit，只读不写） =====
+# 统计三类「官方中文缺失对照」：
+#   缺文件 — 英文文件存在而同名 .zh-CN.json 不存在（整文件无翻译）
+#   缺 key — 英文有条目而中文文件里没有对应 key（官方中文缺条目）
+#   照抄   — 中文与英文完全相同（官方未翻译、原样复制；Mod 显示英文，不算错但值得知道规模）
+# 用于发现官方中文本地化的缺漏边界（如 Backwoods#6963327 删选项这类情况）。
+
+def _audit_pair_files(label, directory, single=None):
+    names = [single] if single else [
+        f for f in sorted(os.listdir(directory))
+        if f.endswith('.json') and not LANG_SUFFIX_RE.search(f)]
+    file_missing, key_missing, copied = [], [], []
+    for name in names:
+        en_path = os.path.join(directory, name)
+        zh_path = os.path.join(directory, name[:-5] + '.zh-CN.json')
+        if not os.path.exists(en_path):
+            continue
+        if not os.path.exists(zh_path):
+            file_missing.append(name[:-5])
+            continue
+        with open(en_path, 'r', encoding='utf-8') as f:
+            en = json.load(f)
+        with open(zh_path, 'r', encoding='utf-8') as f:
+            zh = json.load(f)
+        for k, v in en.items():
+            if not isinstance(v, str) or not v.strip():
+                continue
+            zv = zh.get(k)
+            if not isinstance(zv, str) or not zv.strip():
+                key_missing.append(f'{name[:-5]}#{k[:36]}')
+            elif zv.strip() == v.strip():
+                copied.append(f'{name[:-5]}#{k[:36]}')
+    print(f'\n[{label}] 缺文件 {len(file_missing)} / 缺key {len(key_missing)} / 照抄英文 {len(copied)}')
+    for tag, items in (('缺文件', file_missing), ('缺key', key_missing), ('照抄', copied)):
+        for item in items[:8]:
+            print(f'  [{tag}] {item}')
+        if len(items) > 8:
+            print(f'  [{tag}] ……共 {len(items)} 条')
+    return len(file_missing), len(key_missing), len(copied)
+
+
+def run_audit():
+    """--audit：官方中文缺失对照审计（只读分析，不写任何输出文件）。"""
+    if not os.path.isdir(DIALOGUE_DIR):
+        print('解包目录不存在，请先修改顶部占位路径后再运行。')
+        sys.exit(1)
+    print('===== 官方中文缺失对照审计 =====')
+    sums = [0, 0, 0]
+    sums = [a + b for a, b in zip(sums, _audit_pair_files('对话', DIALOGUE_DIR))]
+    sums = [a + b for a, b in zip(sums, _audit_pair_files('事件', EVENTS_DIR))]
+    for table in sorted(set(STRINGS_TABLES_DIALOGUE_STYLE)
+                        | set(STRINGS_TABLES_LETTER_STYLE)
+                        | set(CURATED_LETTER_TABLES)):
+        sums = [a + b for a, b in zip(sums, _audit_pair_files(
+            f'strings/{table}', STRINGS_DIR, single=table + '.json'))]
+    sums = [a + b for a, b in zip(sums, _audit_pair_files('信件', MAIL_DIR, single='mail.json'))]
+    sums = [a + b for a, b in zip(sums, _audit_pair_files('秘密笔记', SECRET_NOTES_DIR, single='SecretNotes.json'))]
+    print(f'\n===== 审计汇总：缺文件 {sums[0]}，缺key {sums[1]}，照抄英文 {sums[2]} =====')
+
+
 def main():
     # 预检查：占位路径未填或不存在时给出明确提示（替代裸堆栈）
     missing = []
@@ -737,4 +849,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if '--audit' in sys.argv:
+        run_audit()
+    else:
+        main()

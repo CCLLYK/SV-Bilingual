@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -476,6 +477,16 @@ internal static class DialogueBoxPatches
     private static string _lastDialogue = "";
     private static string? _currentTranslation = null;
 
+    // v0.5.0 问答框 hover 选项的译文缓存（按框实例挂载，框销毁自动回收）。
+    // 鼠标/键盘停留在同一行时每帧复用；行切换时重查。无译文缓存 null（回退显示问题译文）。
+    private sealed class ResponseHoverState
+    {
+        public int Index = -1;
+        public string? Zh;
+    }
+
+    private static readonly ConditionalWeakTable<DialogueBox, ResponseHoverState> _hoverStates = new();
+
     internal static void Initialize(IMonitor monitor, TranslationService translations)
     {
         _monitor = monitor;
@@ -498,6 +509,26 @@ internal static class DialogueBoxPatches
             //     （事件 message 旁白 / drawObjectDialogue / quickQuestion 问题文本）
             var dialogue = __instance.characterDialogue;
             string current = __instance.getCurrentString() ?? "";
+
+            // v0.5.0 问答框选项译文：hover/键盘选中的选项行 → 框底下方显示该行译文（问题译文隐藏）。
+            // selectedResponse 由原版 performHoverAction 统一维护（鼠标 hover、手柄 snap 都写入它），
+            // 键盘上下选择同样走该字段——三种输入一个 public 字段全覆盖，无需自行复现行区间公式。
+            // 问题打字机未完时选项尚未出现，selectedResponse 不会命中（原版 performHoverAction 有同样前置检查）。
+            // 无译文（数据缺失）时 TryDraw 返回 false → 回退画问题译文，不闪空。
+            // 注意：必须在 IsNullOrEmpty(current) 早退之前——"无问题、纯选项"型 quickQuestion
+            // （如 Backwoods#6963327，命令里问题为空串）的 dialogues[0] = ""，
+            // 若先早退，此类框的选项译文管线整段失效。空文本时 charIdx(0) >= -1 恒成立，天然兼容。
+            if (__instance.isQuestion
+                && __instance.responses.Length > 0
+                && __instance.characterIndexInDialogue >= current.Length - 1
+                && __instance.selectedResponse >= 0
+                && __instance.selectedResponse < __instance.responses.Length
+                && TryDrawResponseTranslation(__instance, __instance.selectedResponse, b))
+            {
+                return;
+            }
+
+            // 无问题文本（纯选项型 quickQuestion）：无 hover 时没有可显示的内容
             if (string.IsNullOrEmpty(current))
                 return;
 
@@ -551,6 +582,62 @@ internal static class DialogueBoxPatches
         catch (Exception ex)
         {
             _monitor.Log($"Failed in {nameof(Draw_Postfix)}:\n{ex}", LogLevel.Error);
+        }
+    }
+
+    /// <summary>
+    /// v0.5.0 画 hover 选项行的中文译文（框底下方，与问题译文同位置同样式：黑底 + 白字）。
+    /// 交互设计（2026-12-02 定稿）：同一块框底空间内容互斥——无 hover 显示问题译文，
+    /// hover 哪个选项就只显示哪个选项的译文，解决多行译文叠加出屏问题。
+    /// 查询 + ApplyPlaceholders 结果按 (框实例, 行号) 缓存；无译文返回 false（调用方回退画问题译文）。
+    /// </summary>
+    private static bool TryDrawResponseTranslation(DialogueBox box, int index, SpriteBatch b)
+    {
+        try
+        {
+            string en = box.responses[index].responseText;
+            if (string.IsNullOrEmpty(en))
+                return false;
+
+            var state = _hoverStates.GetOrCreateValue(box);
+            if (state.Index != index)
+            {
+                state.Index = index;
+                string? zh = _translations?.Get(en);
+                if (zh != null && _translations != null)
+                    zh = _translations.ApplyPlaceholders(zh);
+                state.Zh = string.IsNullOrEmpty(zh) ? null : zh;
+                _monitor.Log($"[hook] 选项 {index + 1}/{box.responses.Length}: {en} → {state.Zh ?? "(无翻译)"}", LogLevel.Debug);
+            }
+            if (state.Zh == null)
+                return false;
+
+            if (!FontCache.IsLoaded)
+                FontCache.Load();
+
+            int chineseX = box.x + 8;
+            int chineseY = box.y + box.height + 12;
+            int chineseWidth = box.width - 16;
+
+            var snap = FontCache.SaveAndApply();
+            try
+            {
+                int chineseHeight = SpriteText.getHeightOfString(state.Zh, chineseWidth);
+                b.Draw(Game1.staminaRect,
+                    new Rectangle(chineseX - 6, chineseY - 4, chineseWidth + 12, chineseHeight + 8),
+                    Color.Black * 0.55f);
+                SpriteText.drawString(b, state.Zh, chineseX, chineseY, width: chineseWidth, color: Color.White);
+            }
+            finally
+            {
+                FontCache.Restore(snap);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _monitor.Log($"Failed in {nameof(TryDrawResponseTranslation)}:\n{ex}", LogLevel.Error);
+            return false;
         }
     }
 }
