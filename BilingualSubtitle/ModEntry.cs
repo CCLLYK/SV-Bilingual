@@ -41,6 +41,12 @@ public class ModEntry : Mod
             original: AccessTools.Constructor(typeof(LetterViewerMenu), new[] { typeof(string) }),
             postfix: new HarmonyMethod(typeof(LetterPatches), nameof(LetterPatches.CtorText_Postfix))
         );
+        // int 构造（int）：秘密笔记（O79）/海岛日记残页（O842）的阅读窗口；
+        // Collections 菜单的秘密笔记页签回看也走同一构造。按笔记编号精确查翻译。
+        harmony.Patch(
+            original: AccessTools.Constructor(typeof(LetterViewerMenu), new[] { typeof(int) }),
+            postfix: new HarmonyMethod(typeof(LetterPatches), nameof(LetterPatches.CtorInt_Postfix))
+        );
         harmony.Patch(
             original: AccessTools.Method(typeof(LetterViewerMenu), nameof(LetterViewerMenu.draw), new[] { typeof(SpriteBatch) }),
             prefix: new HarmonyMethod(typeof(LetterPatches), nameof(LetterPatches.Draw_Prefix)),
@@ -91,6 +97,26 @@ public class ModEntry : Mod
             "startevent",
             "强制开始事件（跳过前置条件和已看检查）：startevent <eventId> [地点名]。地点缺省为当前地点",
             this.OnStartEventCommand);
+        this.Helper.ConsoleCommands.Add(
+            "shownote",
+            "测试秘密笔记：shownote <编号>（1-27 笔记 / 1001-1011 日记残页）。菜单构造不标记已读，无存档副作用",
+            this.OnShowNoteCommand);
+        this.Helper.ConsoleCommands.Add(
+            "notes",
+            "列出全部秘密笔记编号（标注图片条目）",
+            this.OnNotesCommand);
+        this.Helper.ConsoleCommands.Add(
+            "seenote",
+            "测试辅助：把秘密笔记标记为已读（seenote <编号>），Collections 会出现秘密笔记页签。有存档副作用，可配 unseenote 还原",
+            this.OnSeeNoteCommand);
+        this.Helper.ConsoleCommands.Add(
+            "unseenote",
+            "测试辅助：取消秘密笔记已读标记（unseenote <编号>）。全部撤销后页签消失，存档还原",
+            this.OnUnSeeNoteCommand);
+        this.Helper.ConsoleCommands.Add(
+            "magnifier",
+            "测试辅助：设置/取消放大镜标记（magnifier on|off）。hasMagnifyingGlass 是 Collections 秘密笔记格子的显示条件（CollectionsPage.cs:393）。有存档副作用",
+            this.OnMagnifierCommand);
 #endif
 
         this.Monitor.Log("BilingualSubtitle loaded. DialogueBox.draw + LetterViewerMenu patched.", LogLevel.Info);
@@ -297,6 +323,143 @@ public class ModEntry : Mod
             {
                 this.Monitor.Log($"开始事件 '{eventId}' 失败：{ex.Message}", LogLevel.Error);
             }
+        });
+    }
+
+    private void OnShowNoteCommand(string command, string[] args)
+    {
+        if (args.Length == 0 || !int.TryParse(args[0], out int index))
+        {
+            this.Monitor.Log("用法：shownote <编号>。1-27（秘密笔记）/ 1001-1011（海岛日记残页）。" +
+                "图片条目（如 11）也可打开，用于测试无文本时不出现切换按钮", LogLevel.Warn);
+            return;
+        }
+        _mainThreadQueue.Enqueue(() =>
+        {
+            try
+            {
+                if (Game1.gameMode != 3)
+                {
+                    this.Monitor.Log("需要先载入存档（进入游戏）后才能打开秘密笔记。", LogLevel.Warn);
+                    return;
+                }
+                // 直接构造菜单：不标记已读（secretNotesSeen 在 Object.use 里）、不触发任务副作用，
+                // 可反复开关。revealGiftTaste（笔记 1-9 的礼物提示解锁）会触发但幂等无害。
+                var menu = new LetterViewerMenu(index);
+                Game1.activeClickableMenu = menu;
+                bool isImage = DataLoader.SecretNotes(Game1.content)[index].StartsWith("!");
+                this.Monitor.Log(isImage
+                    ? $"已打开秘密笔记 #{index}（图片条目：无文本，不应出现 CN/EN 切换按钮）"
+                    : $"已打开秘密笔记 #{index}（文本条目：可测 CN/EN 切换按钮与 Z 键）", LogLevel.Info);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"打开秘密笔记 '{args.FirstOrDefault()}' 失败：{ex.Message}" +
+                    "（检查编号是否有效：用 notes 命令列出）", LogLevel.Error);
+            }
+        });
+    }
+
+    private void OnNotesCommand(string command, string[] args)
+    {
+        _mainThreadQueue.Enqueue(() =>
+        {
+            if (Game1.gameMode != 3)
+            {
+                this.Monitor.Log("需要先载入存档（进入游戏）后才能读取秘密笔记数据。", LogLevel.Warn);
+                return;
+            }
+            var data = DataLoader.SecretNotes(Game1.content);
+            var keys = data.Keys.OrderBy(n => n).ToList();
+            int images = data.Values.Count(v => v.StartsWith("!"));
+            this.Monitor.Log($"秘密笔记数据共 {data.Count} 条（图片 {images} / 文本 {data.Count - images}）：", LogLevel.Info);
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                bool img = data[keys[i]].StartsWith("!");
+                sb.Append(keys[i] + (img ? "(图)" : "") + (i % 8 == 7 || i == keys.Count - 1 ? "\n" : ", "));
+            }
+            this.Monitor.Log(sb.ToString(), LogLevel.Info);
+        });
+    }
+
+    private void OnSeeNoteCommand(string command, string[] args)
+    {
+        if (args.Length == 0 || !int.TryParse(args[0], out int index))
+        {
+            this.Monitor.Log("用法：seenote <编号>。有效编号用 notes 命令查。作用：标记已读 → Collections 出现「秘密笔记」页签（回看测试用）", LogLevel.Warn);
+            return;
+        }
+        _mainThreadQueue.Enqueue(() =>
+        {
+            if (Game1.gameMode != 3)
+            {
+                this.Monitor.Log("需要先载入存档（进入游戏）后才能修改。", LogLevel.Warn);
+                return;
+            }
+            if (!DataLoader.SecretNotes(Game1.content).ContainsKey(index))
+            {
+                this.Monitor.Log($"编号 {index} 不在秘密笔记数据中。用 notes 命令列出有效编号。", LogLevel.Warn);
+                return;
+            }
+            if (!Game1.player.secretNotesSeen.Add(index))
+            {
+                this.Monitor.Log($"笔记 #{index} 已是已读状态，无需重复标记。", LogLevel.Info);
+                return;
+            }
+            this.Monitor.Log($"已把笔记 #{index} 标记为已读（存档副作用）。打开游戏菜单 → Collections → 左侧「秘密笔记」页签可回看测试。" +
+                $"测完执行 unseenote {index} 还原该条标记。", LogLevel.Info);
+        });
+    }
+
+    private void OnUnSeeNoteCommand(string command, string[] args)
+    {
+        if (args.Length == 0 || !int.TryParse(args[0], out int index))
+        {
+            this.Monitor.Log("用法：unseenote <编号>。撤销 seenote 的已读标记（还原存档）", LogLevel.Warn);
+            return;
+        }
+        _mainThreadQueue.Enqueue(() =>
+        {
+            if (Game1.gameMode != 3)
+            {
+                this.Monitor.Log("需要先载入存档（进入游戏）后才能修改。", LogLevel.Warn);
+                return;
+            }
+            if (Game1.player.secretNotesSeen.Remove(index))
+            {
+                this.Monitor.Log($"已撤销笔记 #{index} 的已读标记。若全部撤销（secretNotesSeen 清空），Collections 的页签会消失，存档还原。", LogLevel.Info);
+            }
+            else
+            {
+                this.Monitor.Log($"笔记 #{index} 本来就不是已读状态。", LogLevel.Info);
+            }
+        });
+    }
+
+    private void OnMagnifierCommand(string command, string[] args)
+    {
+        string mode = args.FirstOrDefault()?.ToLowerInvariant() ?? "";
+        if (mode != "on" && mode != "off")
+        {
+            this.Monitor.Log("用法：magnifier on|off。on=标记持有放大镜（Collections 秘密笔记格子显示条件）；off=还原", LogLevel.Warn);
+            return;
+        }
+        bool value = mode == "on";
+        _mainThreadQueue.Enqueue(() =>
+        {
+            if (Game1.gameMode != 3)
+            {
+                this.Monitor.Log("需要先载入存档（进入游戏）后才能修改。", LogLevel.Warn);
+                return;
+            }
+            // hasMagnifyingGlass 是计算属性：底层存储在 mailReceived 的 "HasMagnifyingGlass" 标记
+            // （setter 走 Toggle，off 时移除，存档完全还原）
+            Game1.player.hasMagnifyingGlass = value;
+            this.Monitor.Log(value
+                ? "hasMagnifyingGlass = true（存档副作用）。Collections 的秘密笔记区现在会显示格子（已读的笔记可点开回看）。测完执行 magnifier off 还原。"
+                : "hasMagnifyingGlass = false（还原）。",
+                LogLevel.Info);
         });
     }
 #endif

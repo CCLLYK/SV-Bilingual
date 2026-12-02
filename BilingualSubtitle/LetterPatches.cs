@@ -202,6 +202,62 @@ internal static class LetterPatches
     }
 
     /// <summary>
+    /// int 构造 Postfix：秘密笔记（O79）/ 海岛日记残页（O842）的阅读窗口（Object.cs:3990），
+    /// Collections 菜单的秘密笔记页签回看也走同一构造（CollectionsPage.cs:611）。
+    /// 按笔记编号精确查中文（GetSecretNote），无文本反查歧义。
+    ///
+    /// 图片笔记（数据以 "!" 开头，如 !image 6）没有文本分支：游戏不填 mailMessage，
+    /// 英文副本为空 → HasTranslation=false，按钮/Z 键/字体切换自然全部不生效，无需特判。
+    ///
+    /// 占位符用通用版 ApplyPlaceholders（@ → 玩家名等）；秘密笔记数据无 %secretsanta 标记
+    /// （信件专属，且通用版不依赖 isFromCollection 上下文）。
+    /// </summary>
+    internal static void CtorInt_Postfix(LetterViewerMenu __instance, int secretNoteIndex)
+    {
+        try
+        {
+            var st = GetOrCreateState(__instance);
+            st.EnglishPages = new List<string>(__instance.mailMessage);
+            if (st.EnglishPages.Count == 0)
+                return; // 图片笔记：无文本
+
+            string? zh = _translations?.GetSecretNote(secretNoteIndex);
+            if (string.IsNullOrEmpty(zh))
+            {
+                _monitor.Log($"[note] 无中文翻译：#{secretNoteIndex}", LogLevel.Debug);
+                return;
+            }
+
+            // 占位符正向替换（与游戏构造英文笔记一致：int 构造里 @ 已换成英文玩家名，中文侧同规则）
+            zh = _translations?.ApplyPlaceholders(zh) ?? zh;
+
+            // 中文分页：必须用中文字体度量（同 Ctor_Postfix）
+            if (!FontCache.IsLoaded)
+                FontCache.Load();
+
+            int pageHeight = __instance.height - 128;
+            if (__instance.HasInteractable())
+                pageHeight -= 32;
+
+            var snap = FontCache.SaveAndApply();
+            try
+            {
+                st.ChinesePages = SpriteText.getStringBrokenIntoSectionsOfHeight(
+                    zh, __instance.width - 64, pageHeight);
+            }
+            finally
+            {
+                FontCache.Restore(snap);
+            }
+            _monitor.Log($"[note] 就绪：#{secretNoteIndex}（英 {st.EnglishPages.Count} 页 / 中 {st.ChinesePages.Count} 页）", LogLevel.Debug);
+        }
+        catch (Exception ex)
+        {
+            _monitor.Log($"LetterPatches CtorInt_Postfix 失败：\n{ex}", LogLevel.Error);
+        }
+    }
+
+    /// <summary>
     /// 对中文译文做占位符正向替换：通用部分（@ %farm %spouse 等）走 TranslationService.ApplyPlaceholders，
     /// 这里补上信件专属的 %secretsanta（依赖 menu.isFromCollection 上下文）。
     /// </summary>

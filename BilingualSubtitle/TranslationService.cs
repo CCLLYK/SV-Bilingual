@@ -15,6 +15,10 @@ internal class TranslationService
     private readonly Dictionary<string, string> _mailTranslations = new();
     private readonly IMonitor _monitor;
 
+    // 秘密笔记/日记残页（LetterViewerMenu(int) 构造）：key=笔记编号（"1"-"27" 秘密笔记、
+    // "1001"-"1011" 海岛日记残页），value=整篇中文正文。%revealtaste 标记已在提取侧剥掉。
+    private readonly Dictionary<string, string> _secretNoteTranslations = new();
+
     // 信纸文本（单参 LetterViewerMenu 的内容来源：失落之书/地图告示/精选信纸）。
     // 与主查询字典分开：带 {0}/{1} 参数的模板走正则骨架匹配（见 GetLetterText）。
     private readonly Dictionary<string, string> _letterTranslations = new();
@@ -59,6 +63,19 @@ internal class TranslationService
             foreach (var kv in mailData)
                 _mailTranslations[kv.Key] = kv.Value;
             monitor.Log($"已加载 {_mailTranslations.Count} 封信件翻译", LogLevel.Info);
+        }
+
+        // 秘密笔记/日记残页翻译：key=笔记编号，value=整篇中文正文（含 ^ 换行与 @ 占位符）
+        var secretNoteData = helper.Data.ReadJsonFile<Dictionary<string, string>>("translations/secret_notes.json");
+        if (secretNoteData == null || secretNoteData.Count == 0)
+        {
+            monitor.Log("未找到秘密笔记翻译数据 translations/secret_notes.json。秘密笔记将不显示中文。", LogLevel.Warn);
+        }
+        else
+        {
+            foreach (var kv in secretNoteData)
+                _secretNoteTranslations[kv.Key] = kv.Value;
+            monitor.Log($"已加载 {_secretNoteTranslations.Count} 条秘密笔记翻译", LogLevel.Info);
         }
     }
 
@@ -239,5 +256,15 @@ internal class TranslationService
         if (string.IsNullOrEmpty(mailTitle))
             return null;
         return _mailTranslations.TryGetValue(mailTitle, out var zh) ? zh : null;
+    }
+
+    /// <summary>
+    /// 按编号查秘密笔记/日记残页的中文译文（LetterViewerMenu(int) 构造的 secretNoteIndex）。
+    /// 返回的文本含占位符（@ 等），调用方在显示前需做正向替换。
+    /// 无匹配返回 null。编号参数与提取数据的 key（"1"、"1001" 等）直接对应。
+    /// </summary>
+    public string? GetSecretNote(int noteIndex)
+    {
+        return _secretNoteTranslations.TryGetValue(noteIndex.ToString(), out var zh) ? zh : null;
     }
 }

@@ -14,6 +14,7 @@
   3. Strings/*.json             → strings.json        字符串表（对话式标记体系）
                                    letter_strings.json 信纸文本（失落之书/地图告示/精选信纸）
   4. Data/Events/*.json         → events.json         事件脚本文本（speak/message/头顶台词/问答）
+  5. Data/SecretNotes.json      → secret_notes.json   秘密笔记/日记残页（按编号索引）
 
   对话文本按 #$b# / #$e# 拆分多句，去掉命令标记（$h $s 等）与 ${a^b}$ 性别块（展开为男/女两条）。
   事件脚本按引号感知规则切命令（镜像 Event.ParseCommands / ArgUtility.SplitQuoteAware）。
@@ -26,7 +27,7 @@
 用法：
   1. 修改下方两个占位路径（标注 ← 改这里）
   2. python extract_translations_template.py
-  3. 生成的 5 份 json 复制到 Mod 的 translations/ 目录即可被 Mod 加载
+  3. 生成的 6 份 json 复制到 Mod 的 translations/ 目录即可被 Mod 加载
 """
 
 import json
@@ -59,6 +60,11 @@ LETTER_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'letter_strings.json')
 
 EVENTS_DIR = os.path.join(UNPACKED_DIR, 'Data', 'Events')
 EVENTS_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'events.json')
+
+# 秘密笔记/日记残页：Data/SecretNotes.json(英) 与 .zh-CN.json(中)，按编号 key 对齐
+# key 为笔记编号："1"-"27" 秘密笔记（O79）、"1001"-"1011" 海岛日记残页（O842，>= JOURNAL_INDEX 1000）
+SECRET_NOTES_DIR = os.path.join(UNPACKED_DIR, 'Data')
+SECRET_NOTES_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'secret_notes.json')
 
 # strings 表分两种标记体系：
 # - 对话式（流经 Dialogue 显示，和 Characters/Dialogue 同一套标记体系）：StringsFromCSFiles、Characters
@@ -161,6 +167,26 @@ def clean_mail_text(text):
     text = MAIL_TAG_RE.sub('', text)    # 剥 [letterbg]/[textcolor] 等
     text = MAIL_PERCENT_CMD_RE.sub('', text)  # 剥独立 %cmd，保留占位符
     text = MAIL_DOUBLE_PERCENT_RE.sub('', text)  # 兜底残余 %%
+    return text.strip()
+
+
+# ===== 秘密笔记清理 =====
+# 秘密笔记/日记残页（LetterViewerMenu(int) 构造）标记体系（LetterViewerMenu.cs:139-149）：
+#   - '!' 开头 → 图片笔记（SecretNotesImages 图集），无文本，提取时跳过
+#   - '^' 换行、'@' 玩家名占位符，保留（@ 由 Mod 运行时 ApplyPlaceholders 替换）
+#   - %revealtaste:NPC:itemId：运行时（Utility.ParseGiftReveals）只作 revealGiftTaste 副作用
+#     （解锁 NPC 礼物喜好提示），随后整段从文本删除——不产生可见内容，提取时同步剥掉。
+#     兼容旧格式（标记后直接跟名字+数字，无冒号）。
+#   - [letterbg]/[textcolor] 标签被 ApplyCustomFormatting 消费，防御性剥掉（当前数据无）
+SECRET_NOTE_REVEALTASTE_RE = re.compile(r'%revealtaste:?[^\s#%${^*]*')
+SECRET_NOTE_BARE_REVEALTASTE_RE = re.compile(r'%revealtaste')
+
+
+def clean_secret_note_text(text):
+    """清理秘密笔记中文文本：剥 %revealtaste 标记与格式标签，保留正文 + 换行(^) + @ 占位符。"""
+    text = SECRET_NOTE_REVEALTASTE_RE.sub('', text)
+    text = SECRET_NOTE_BARE_REVEALTASTE_RE.sub('', text)
+    text = LETTER_TAG_RE.sub('', text)
     return text.strip()
 
 
@@ -321,6 +347,51 @@ def extract_mails():
 
     print(f'\n[mail] 提取完成：{len(output)} 封信件中文译文（跳过 {skipped}）')
     print(f'  输出：{MAIL_OUTPUT_FILE}')
+    if output:
+        sample_k = next(iter(output))
+        print(f'  样本 [{sample_k}]:')
+        print(f'    {output[sample_k][:120]}...')
+
+
+def extract_secret_notes():
+    """提取秘密笔记/日记残页中文译文：按编号 key 对齐 SecretNotes.json(英) 与 .zh-CN.json(中)，
+    图片条目（! 开头）跳过，只保留中文译文（清理标记后），输出 { 编号: 中文文本 }。
+    编号即 LetterViewerMenu(int) 构造的 secretNoteIndex（Mod 按 key 精确查询，无文本歧义）。"""
+    en_path = os.path.join(SECRET_NOTES_DIR, 'SecretNotes.json')
+    zh_path = os.path.join(SECRET_NOTES_DIR, 'SecretNotes.zh-CN.json')
+    if not os.path.exists(en_path) or not os.path.exists(zh_path):
+        print(f'\n[secret_notes] 跳过：未找到 SecretNotes.json / SecretNotes.zh-CN.json 于 {SECRET_NOTES_DIR}')
+        return
+
+    with open(en_path, 'r', encoding='utf-8') as f:
+        en = json.load(f)
+    with open(zh_path, 'r', encoding='utf-8') as f:
+        zh = json.load(f)
+
+    output = {}
+    stats = {'images': 0, 'skipped': 0, 'no_zh': 0}
+    for k, en_v in en.items():
+        if not isinstance(en_v, str) or not en_v:
+            stats['skipped'] += 1
+            continue
+        if en_v.startswith('!'):
+            stats['images'] += 1  # 图片笔记：!image <图集索引>，渲染 SecretNotesImages，无文本
+            continue
+        zh_v = zh.get(k)
+        if not isinstance(zh_v, str):
+            stats['no_zh'] += 1
+            continue
+        zh_clean = clean_secret_note_text(zh_v)
+        if zh_clean:
+            output[k] = zh_clean
+
+    os.makedirs(os.path.dirname(SECRET_NOTES_OUTPUT_FILE), exist_ok=True)
+    with open(SECRET_NOTES_OUTPUT_FILE, 'w', encoding='utf-8') as f:
+        json.dump(output, f, ensure_ascii=False, indent=2)
+
+    print(f'\n[secret_notes] 提取完成：{len(output)} 条文本笔记'
+          f'（图片 {stats["images"]} 跳过，非字符串 {stats["skipped"]}，无中文 {stats["no_zh"]}）')
+    print(f'  输出：{SECRET_NOTES_OUTPUT_FILE}')
     if output:
         sample_k = next(iter(output))
         print(f'  样本 [{sample_k}]:')
@@ -636,6 +707,9 @@ def main():
     print(f"  输出：{OUTPUT_FILE}")
 
     extract_mails()
+
+    # 秘密笔记/日记残页翻译提取（按编号索引，独立文件，不进文本冲突报告体系）
+    extract_secret_notes()
 
     strings_output, letter_output = extract_strings_tables()
 
