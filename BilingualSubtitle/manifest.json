@@ -1,7 +1,7 @@
 {
   "Name": "Bilingual Subtitle",
   "Author": "li",
-  "Version": "0.5.1",
+  "Version": "0.5.2",
   "Description": "Show bilingual subtitles (English + Chinese) for dialogues, events (with interactive question choices), mail letters, letter-form texts (notes, signs, lost books) and secret notes / journal scraps.",
   "UniqueID": "li.BilingualSubtitle",
   "EntryDll": "BilingualSubtitle.dll",

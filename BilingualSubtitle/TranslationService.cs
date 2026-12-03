@@ -25,6 +25,11 @@ internal class TranslationService
     private readonly List<KeyValuePair<string, string>> _paramLetterEntries = new();
     private readonly Dictionary<string, Regex> _templateRegexCache = new();
 
+    // 气泡带参模板（v0.5.2：SpeechBubbles 的 {0}=玩家名 {1}=农场名 条目）。
+    // 与信纸带参模板同机制（正则骨架匹配），但只服务头顶气泡查询（GetBubbleText），
+    // 独立存放避免与信纸骨架互相误命中。
+    private readonly List<KeyValuePair<string, string>> _bubbleParamEntries = new();
+
     public TranslationService(IModHelper helper, IMonitor monitor)
     {
         _monitor = monitor;
@@ -50,6 +55,19 @@ internal class TranslationService
                     _paramLetterEntries.Add(kv);
             }
             monitor.Log($"已加载 {_letterTranslations.Count} 条信纸文本翻译（带参模板 {_paramLetterEntries.Count} 条）", LogLevel.Info);
+        }
+
+        // 气泡带参模板（SpeechBubbles 的 {0}=玩家名 {1}=农场名 条目，供头顶气泡骨架匹配）
+        var bubbleData = helper.Data.ReadJsonFile<Dictionary<string, string>>("translations/bubble_templates.json");
+        if (bubbleData == null || bubbleData.Count == 0)
+        {
+            monitor.Log("未找到气泡模板数据 translations/bubble_templates.json（带参气泡将不显示中文）。", LogLevel.Warn);
+        }
+        else
+        {
+            foreach (var kv in bubbleData)
+                _bubbleParamEntries.Add(kv);
+            monitor.Log($"已加载 {_bubbleParamEntries.Count} 条气泡带参模板", LogLevel.Info);
         }
 
         // 信件翻译：key=mailTitle，value=整封中文正文（含 ^ 换行与 @ 等占位符）
@@ -266,5 +284,24 @@ internal class TranslationService
     public string? GetSecretNote(int noteIndex)
     {
         return _secretNoteTranslations.TryGetValue(noteIndex.ToString(), out var zh) ? zh : null;
+    }
+
+    /// <summary>
+    /// 头顶气泡文本查找（v0.5.2）：先精确匹配主字典；失败后对气泡带参模板做正则骨架匹配。
+    /// 骨架 {0}/{1} 位置匹配任意内容（解决玩家名=农场名时无法反推占位符的歧义，
+    /// 与信纸模板 GetLetterText 同机制），命中后中文侧由 ApplyPlaceholders 按语义替换。
+    /// </summary>
+    public string? GetBubbleText(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return null;
+        if (_translations.TryGetValue(text, out var zh))
+            return zh;
+        foreach (var kv in _bubbleParamEntries)
+        {
+            if (GetTemplateRegex(kv.Key).IsMatch(text))
+                return kv.Value;
+        }
+        return null;
     }
 }

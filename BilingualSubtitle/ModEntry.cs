@@ -28,6 +28,17 @@ public class ModEntry : Mod
             postfix: new HarmonyMethod(typeof(DialogueBoxPatches), nameof(DialogueBoxPatches.Draw_Postfix))
         );
 
+        // 头顶气泡（v0.5.2，叠加式）：postfix 在英文气泡正上方画中文（alpha/颜色同步渐隐）。
+        // 覆盖事件 textAboveHead、商店迎客（SpeechBubbles）、蛋黄酱反应等全部 NPC.showTextAboveHead 入口。
+        // 注意：NPC 的 draw 实现是双参 draw(SpriteBatch, float alpha)（NPC.cs:5192）——
+        // 单参 draw(SpriteBatch) 在 NPC 无实现（只有基类 Character 的虚声明），patch 虚声明会被 Harmony 拒绝。
+        // 祝尼魔（Junimo）气泡为独立入口且不调 base.draw，天然不在此 patch 范围（用户决策：后续再说）。
+        NPCPatches.Initialize(this.Monitor, translationService);
+        harmony.Patch(
+            original: AccessTools.Method(typeof(NPC), nameof(NPC.draw), new[] { typeof(SpriteBatch), typeof(float) }),
+            postfix: new HarmonyMethod(typeof(NPCPatches), nameof(NPCPatches.Draw_Postfix))
+        );
+
         // 信件：构造 postfix（存英文副本+算中文分页）、draw prefix（中文模式切字体）+
         //       draw finalizer（恢复字体+画按钮）、receiveLeftClick / receiveKeyPress prefix
         //       （拦截切换按钮与 Z 键）
@@ -118,6 +129,14 @@ public class ModEntry : Mod
             "magnifier",
             "测试辅助：设置/取消放大镜标记（magnifier on|off）。hasMagnifyingGlass 是 Collections 秘密笔记格子的显示条件（CollectionsPage.cs:393）。有存档副作用",
             this.OnMagnifierCommand);
+        this.Helper.ConsoleCommands.Add(
+            "giveitem",
+            "测试辅助：获得物品（giveitem <物品ID> [数量]）。蛋黄酱=306（对 NPC 使用可测气泡反应）",
+            this.OnGiveItemCommand);
+        this.Helper.ConsoleCommands.Add(
+            "settime",
+            "测试辅助：设置当前时间（settime <HHMM>）。例：settime 800（8:00）、settime 1400（14:00）、settime 2200（22:00）。范围 600-2600。NPC 日程按时间分段，建议设置后重新进入当前地图刷新 NPC 位置",
+            this.OnSetTimeCommand);
 #endif
 
         this.Monitor.Log("BilingualSubtitle loaded. DialogueBox.draw + LetterViewerMenu patched.", LogLevel.Info);
@@ -461,6 +480,56 @@ public class ModEntry : Mod
                 ? "hasMagnifyingGlass = true（存档副作用）。Collections 的秘密笔记区现在会显示格子（已读的笔记可点开回看）。测完执行 magnifier off 还原。"
                 : "hasMagnifyingGlass = false（还原）。",
                 LogLevel.Info);
+        });
+    }
+
+    private void OnGiveItemCommand(string command, string[] args)
+    {
+        if (args.Length == 0 || !int.TryParse(args[0], out int itemId))
+        {
+            this.Monitor.Log("用法：giveitem <物品ID> [数量]。示例：giveitem 306（蛋黄酱）、giveitem 72 5（钻石×5）", LogLevel.Warn);
+            return;
+        }
+        int count = args.Length > 1 && int.TryParse(args[1], out int c) ? Math.Max(1, Math.Min(999, c)) : 1;
+        _mainThreadQueue.Enqueue(() =>
+        {
+            try
+            {
+                if (Game1.gameMode != 3)
+                {
+                    this.Monitor.Log("需要先载入存档（进入游戏）后才能给物品。", LogLevel.Warn);
+                    return;
+                }
+                var item = new StardewValley.Object(itemId.ToString(), count);
+                Game1.player.addItemToInventory(item);
+                this.Monitor.Log($"已获得 {count} × {item.DisplayName}（物品ID {itemId}）。", LogLevel.Info);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"给物品失败（物品ID {itemId}）：{ex.Message}。检查物品ID是否有效（蛋黄酱=306）。", LogLevel.Error);
+            }
+        });
+    }
+
+    private void OnSetTimeCommand(string command, string[] args)
+    {
+        // Game1.timeOfDay 是「HHMM 数字制」：800 = 8:00，1330 = 13:30，600 = 6:00，2600 = 凌晨 2:00。
+        // 限定 3-4 位数字避免 "8"（0:08）这类歧义输入。
+        if (args.Length == 0 || args[0].Length < 3 || args[0].Length > 4 || !int.TryParse(args[0], out int hhmm))
+        {
+            this.Monitor.Log("用法：settime <HHMM>（3-4 位数字）。示例：settime 800（8:00）、settime 1400（14:00）、settime 2200（22:00）、settime 2600（凌晨2:00）", LogLevel.Warn);
+            return;
+        }
+        if (hhmm < 600 || hhmm > 2600)
+        {
+            this.Monitor.Log("时间需在 600（6:00）到 2600（凌晨2:00）之间。", LogLevel.Warn);
+            return;
+        }
+        _mainThreadQueue.Enqueue(() =>
+        {
+            Game1.timeOfDay = hhmm;
+            this.Monitor.Log($"已设置时间：{hhmm / 100}:{hhmm % 100:D2}。", LogLevel.Info);
+            this.Monitor.Log("提示：日程只能向前推进（时间回退不会让 NPC 走回头路）；NPC 位置在重新进入当前地图后按新时间刷新。", LogLevel.Info);
         });
     }
 #endif

@@ -56,6 +56,7 @@ MAIL_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'mails.json')
 
 STRINGS_DIR = os.path.join(UNPACKED_DIR, 'Strings')
 STRINGS_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'strings.json')
+BUBBLE_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'bubble_templates.json')
 LETTER_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'letter_strings.json')
 
 EVENTS_DIR = os.path.join(UNPACKED_DIR, 'Data', 'Events')
@@ -113,9 +114,12 @@ SECRET_NOTES_DIR = os.path.join(UNPACKED_DIR, 'Data')
 SECRET_NOTES_OUTPUT_FILE = os.path.join(TRANSLATIONS_DIR, 'secret_notes.json')
 
 # strings 表分两种标记体系：
-# - 对话式（流经 Dialogue 显示，和 Characters/Dialogue 同一套标记体系）：StringsFromCSFiles、Characters
+# - 对话式（流经 Dialogue/头顶气泡显示，和 Characters/Dialogue 同一套标记体系）：
+#     StringsFromCSFiles、Characters、SpeechBubbles（v0.5.2 纳入：NPC 进店迎客等头顶气泡，
+#     70 条官方中文完整）。SpeechBubbles 的带参条目（{0}=玩家名 {1}=农场名，LoadString 注入）
+#     单独输出 bubble_templates.json 供运行时正则骨架匹配（玩家名=农场名时精确匹配必然失败）
 # - 信纸式（流经 LetterViewerMenu 显示）：Notes（失落之书页）、StringsFromMaps（地图告示）
-STRINGS_TABLES_DIALOGUE_STYLE = ["StringsFromCSFiles", "Characters"]
+STRINGS_TABLES_DIALOGUE_STYLE = ["StringsFromCSFiles", "Characters", "SpeechBubbles"]
 STRINGS_TABLES_LETTER_STYLE = ["Notes", "StringsFromMaps"]
 # 排除的信纸 key：{0} 语义不是玩家名（如 CranePlay 的价格），不参与 Mod 端带参模板正则匹配，
 # 避免骨架误命中后把价格替换成玩家名。它们也不在双语字幕目标内，整体不提取。
@@ -629,7 +633,8 @@ def extract_strings_tables():
     信纸式表用 clean_letter_string（^ 换行 / 标签剥离 / {0}/{1} 模板保留）输出 letter_strings.json。"""
     dialogue_output = {}
     letter_output = {}
-    stats = {'dialogue_pairs': 0, 'letter_pairs': 0, 'skipped': 0}
+    bubble_output = {}
+    stats = {'dialogue_pairs': 0, 'letter_pairs': 0, 'bubble_pairs': 0, 'skipped': 0}
 
     def load_table(table):
         with open(os.path.join(STRINGS_DIR, table + '.json'), 'r', encoding='utf-8') as f:
@@ -639,18 +644,27 @@ def extract_strings_tables():
             zh = json.load(f)
         return en, zh
 
-    # 对话式：StringsFromCSFiles、Characters → strings.json
+    # 对话式：StringsFromCSFiles、Characters、SpeechBubbles → strings.json / bubble_templates.json
     for table in STRINGS_TABLES_DIALOGUE_STYLE:
         en, zh = load_table(table)
         for key, en_v in en.items():
             zh_v = zh.get(key)
+            # SpeechBubbles 的带参条目（{0}=玩家名 {1}=农场名，运行时 LoadString 注入）单独输出：
+            # 运行时显示文本已注入实际值，玩家名=农场名时精确匹配必然失败（v0.3.0 信纸模板同款
+            # 歧义），走正则骨架匹配（Mod 端 GetBubbleText）
+            is_bubble_param = table == 'SpeechBubbles' and ('{0}' in en_v or '{1}' in en_v)
             if not isinstance(en_v, str) or not isinstance(zh_v, str):
                 stats['skipped'] += 1
                 continue
             for en_clean, zh_clean in extract_pairs(en_v, zh_v):
-                if en_clean and zh_clean and en_clean not in dialogue_output:
-                    dialogue_output[en_clean] = zh_clean
-                    stats['dialogue_pairs'] += 1
+                if en_clean and zh_clean:
+                    if is_bubble_param:
+                        if en_clean not in bubble_output:
+                            bubble_output[en_clean] = zh_clean
+                            stats['bubble_pairs'] += 1
+                    elif en_clean not in dialogue_output:
+                        dialogue_output[en_clean] = zh_clean
+                        stats['dialogue_pairs'] += 1
 
     # 信纸式：Notes（失落之书页）、StringsFromMaps（地图告示）→ letter_strings.json
     for table in STRINGS_TABLES_LETTER_STYLE:
@@ -680,8 +694,10 @@ def extract_strings_tables():
 
     apply_value_overrides(dialogue_output, 'strings对话式')
     apply_value_overrides(letter_output, 'strings信纸式')
+    apply_value_overrides(bubble_output, '气泡模板')
     for path, data in ((STRINGS_OUTPUT_FILE, dialogue_output),
-                       (LETTER_OUTPUT_FILE, letter_output)):
+                       (LETTER_OUTPUT_FILE, letter_output),
+                       (BUBBLE_OUTPUT_FILE, bubble_output)):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
